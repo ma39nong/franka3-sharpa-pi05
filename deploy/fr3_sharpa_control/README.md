@@ -586,3 +586,23 @@ video/four_view/four_cameras.mp4   # 头部／左腕；右腕／局部，2×2布
 
 
 DAgger 新增直接 MCAP 保存（默认）及原 rosbag 二选一，按 episode 评级归档。使用前需填写真实模型、标定和时钟配置，详见 [MCAP 保存与验收](MCAP.md)。
+
+
+## Rosbag 生命周期与离线验收（2026-11-30）
+
+`recording.json` 的 `COMPLETE` 只描述写包收尾，不是训练数据验收结论。rosbag 在硬件清理、写包关闭和视频导出完成后独立执行 postflight，不占用控制循环或录制器的15秒关闭等待，也不在长时间数据检查期间持有质量操作锁。验收结果写入每个episode内的`collection_state.json`，精简后在`episode.json/run_summary`中保留原录制报告和验收报告。原有评级及执行异常信息不改写。
+
+检查实际sqlite3数据库的quick_check、各卷及话题计数、类型/CDR结构、图像宽高/编码/stride、关节名/维度/有限值、消息源时间与真实录制门控、启用通道连续性、网关反馈、两臂已接受目标和SHA-256；只在通过后填入`finalized=true`及真实共同源时间窗。连续传感/手部命令流以现有200ms鲜度边界检查；网关明确报告某臂inactive时允许保持最后一个已接受目标，不插值、不伪造目标，也不按该臂的最后一次命令截短回合。训练转换仍执行自己的对齐、模态及输出检查，postflight不等于训练包认证。
+
+新命令话题为`/teleop/validated_arm_commands`及`/sharpa/{left,right}/command`。旧包可从`/openpi/executed_joint_targets`按左右手的22个关节名读取SDK已提交目标，转换器提供逻辑上的独立手部流，原sqlite字节不改写。旧58D中的机械臂目标不作为网关后目标；缺少真实网关接受记录、未收尾或内容不合格的旧包会明确拒绝。
+
+本机`convert_data`和`convert_data_job-worker`已接入同一版本的只读适配模块，支持独立录制报告、归并报告和本程序生成的验收状态；已有原数采`collection_state.json`继续沿用原流程。原始包验收后复制、暂存、裁剪时保留生命周期证据及源时间映射。关闭旧的可选元数据门槛也不会绕过DAgger数据验收。三个仓库中的独立validator为相同文件，更新时须同步，不能只部署其中一份。
+
+旧式日期/分钟布局若把录制报告放在rosbag目录外，先在原工作机补验并生成自包含旁车文件：
+
+```bash
+cd /home/descfly/LTT/franka3-sharpa-pi05
+.venv/bin/python -m deploy.fr3_sharpa_control.rosbag_lifecycle /path/to/rosbag --run-directory /path/to/run --write
+```
+
+不加`--write`时仅打印只读验收结果。`--write`仅原子写入本程序的验收旁车文件，不改sqlite、metadata.yaml、评级或原报告，拒绝覆盖原数采程序生成的状态。失败时保留具体缺项；不能把COMPLETE手工改名成finalized。解码依赖`rosbags>=0.10.11,<0.12`及PyYAML，GUI/CLI执行验收的Python环境均需安装；ROS启动预检也会检查解码依赖。MCAP录制、清单、导出与生命周期路径不接入本验收器。

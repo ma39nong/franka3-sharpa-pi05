@@ -248,6 +248,12 @@ def main():
     validate_specs(static_extrinsics)
     import rclpy
     if args.check:
+        # Fail before hardware up if the independent rosbag postflight decoder
+        # is unavailable. MCAP dispatch returns above this rosbag-only branch.
+        from rosbags.typesys import Stores,get_typestore,get_types_from_msg
+        from .rosbag_lifecycle import STATUS_DEF
+        validation_store=get_typestore(Stores.ROS2_HUMBLE)
+        validation_store.register(get_types_from_msg(STATUS_DEF,'teleop_interfaces/msg/ArmCommandStatus'))
         import importlib
         import tempfile
         import numpy as np

@@ -120,6 +120,18 @@ def compact_finalize(directory):
     if not compact_run(directory):
         return
     from . import quality
+    # Potentially multi-GB postflight runs after device cleanup, outside the
+    # quality lock; it must not stall grading/status readers or recorder close.
+    if (directory/'rosbag'/'metadata.yaml').is_file():
+        value=quality.read(directory)
+        export_path=directory/'video_export.json'
+        exporting=export_path.is_file() and json.loads(export_path.read_text()).get('status') in ('QUEUED','EXPORTING','RUNNING')
+        if value.get('recording_format')=='rosbag' and value.get('review_ready') and not exporting:
+            from .rosbag_lifecycle import write_state
+            bag=quality.payload(directory,value)
+            current=bag/'collection_state.json'
+            if not current.exists() or json.loads(current.read_text()).get('adapter')=='dagger-rosbag-postflight-v1':
+                write_state(bag,run_directory=directory)
     with quality.locked(directory):
         try:
             value = quality.read(directory)
@@ -144,6 +156,9 @@ def compact_finalize(directory):
                 diagnostics[path.name] = json.loads(path.read_text())
         if not reports and not diagnostics:
             return
+        if value and value.get('recording_format')=='rosbag':
+            state_path=quality.payload(directory,value)/'collection_state.json'
+            if state_path.is_file():reports['rosbag_validation.json']=json.loads(state_path.read_text())
         stored_in_episode=False
         if value:
             bag = quality.payload(directory, value)

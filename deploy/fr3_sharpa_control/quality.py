@@ -231,11 +231,27 @@ def summary(directory):
         warnings.append("录制报告无法读取：" + evidence_error)
     if available and recording.get("ended_unix_ns") is None:
         warnings.append("录制器未留下完整收尾报告，人工评级不会补全该证据")
+    postflight={}
+    if value.get('recording_format','rosbag')=='rosbag':
+        state_file=bag/'collection_state.json'
+        if state_file.is_file():
+            try:
+                state=json.loads(state_file.read_text())
+                if not isinstance(state,dict):raise ValueError('验收报告顶层必须是对象')
+                valid=state.get('finalized') is True and not state.get('failures')
+                postflight={'rosbag_postflight_status':'PASSED' if valid else 'FAILED',
+                            'rosbag_postflight_failures':state.get('failures',[])}
+                if not valid:warnings.append('rosbag数据验收未通过：'+'; '.join(map(str,state.get('failures',[]))))
+            except (OSError,ValueError) as error:
+                postflight={'rosbag_postflight_status':'FAILED'};warnings.append('rosbag验收报告不可读：'+str(error))
+        else:
+            postflight={'rosbag_postflight_status':'UNVERIFIED'}
+            if started:warnings.append('rosbag尚未完成数据验收；COMPLETE仅表示录制器收尾')
     storage = value.get("archive")
     archive_directory = (bag.resolve() if storage.get("layout") == "bag-episode-v1"
                          else directory.resolve()) if storage else None
     archive_pending = bool(storage and value["grade"] and archive_directory.parent.name != value["grade"])
-    return {**value, "directory": str(directory),
+    return {**value, **postflight, "directory": str(directory),
             "archive_directory": str(archive_directory) if storage else None,
             "archive_pending": archive_pending, "recording_status": bag_status,
             "recording_error": recording.get("error"), "counts": recording.get("counts", {}),
