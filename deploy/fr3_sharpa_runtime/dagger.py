@@ -11,9 +11,14 @@ import time
 
 import numpy as np
 
+from .joint_timing import JOINT_MAX_AGE_S
+
 GROUPS = ('left_arm', 'left_hand', 'right_arm', 'right_hand')
 SLICES = (slice(0, 7), slice(7, 29), slice(29, 36), slice(36, 58))
-ACTIVE = ('POLICY', 'HOLDING', 'HOLD', 'HUMAN_LEFT', 'RESUMING')
+SIDES = ('left', 'right')
+HUMAN_MODES = ('HUMAN_LEFT', 'HUMAN_RIGHT', 'HUMAN_BOTH')
+SIDE_SLICES = dict(left=(slice(0, 7), slice(7, 29)), right=(slice(29, 36), slice(36, 58)))
+ACTIVE = ('POLICY', 'HOLDING', 'HOLD', *HUMAN_MODES, 'RESUMING')
 FRESH_PREDICTION_MAX_AGE_NS = 240_000_000
 
 
@@ -43,10 +48,10 @@ class DaggerAuthority:
         self.generation = 0
         self.intervention_id = 0
         self.intervening = False
-        self.hold_since = None
-        self.previous_feedback = None
-        self.anchor = self.input_anchor = None
-        self.input_session = None
+        self.sides = {side: dict(following=False, hold_since=None, hold_confirmed=False,
+            previous_feedback=None, anchor=None, input_anchor=None, input_session=None,
+            input_ready=False, input_error=f'waiting for {side} GELLO and MANUS') for side in SIDES}
+        self.lost_sides = set()
         self.reason = ''
         self.stage = self.prompt = None
         self.last_contact = clock()
@@ -67,7 +72,10 @@ class DaggerAuthority:
                         intervention_id=self.intervention_id if self.intervening else None,
                         hold_confirmed=self.mode == 'HOLD', sequence=self.sequence, frame_index=self.frame_index,
                         stage=self.stage, prompt=self.prompt, reason=self.reason,
-                        input_ready=self.input_ready, input_error=self.input_error)
+                        input_ready=self.input_ready, input_error=self.input_error,
+                        sides={side: {key: state[key] for key in
+                            ('following', 'hold_confirmed', 'input_ready', 'input_error')}
+                            for side, state in self.sides.items()})
 
     def event(self, name, **fields):
         # Buffered until both hand sends and ArmCommand.publish have succeeded.
@@ -76,17 +84,28 @@ class DaggerAuthority:
     def invalidate(self, reason):
         self.generation += 1
         self.hold = self.last.copy()
-        self.hold_since = None
-        self.previous_feedback = None
         self.reason = reason
+        for state in self.sides.values():
+            state.update(following=False, hold_since=None, hold_confirmed=False, previous_feedback=None)
 
-    def check_input(self, human, now):
+    def _human_mode(self):
+        following = [side for side in SIDES if self.sides[side]['following']]
+        self.mode = ('HUMAN_BOTH' if len(following) == 2 else 'HUMAN_' + following[0].upper()
+                     if following else 'HOLD' if all(s['hold_confirmed'] for s in self.sides.values())
+                     else 'HOLDING')
+
+    def check_input(self, human, now, side='left'):
+        # Old in-process integrations supply a flat, left-only input packet.
+        if human is not None and ('left' in human or 'right' in human):
+            human = human.get(side)
+        elif side != 'left':
+            human = None
         if human is None:
-            raise ValueError('Left GELLO/MANUS input missing')
+            raise ValueError(f'{side} GELLO/MANUS input missing')
         for key in ('arm_time', 'hand_time'):
             age = now - human[key]
-            if not 0 <= age <= human.get('timeout_s', .2):
-                raise ValueError('Left input stale/future: ' + key)
+            if not 0 <= age <= human.get('timeout_s', JOINT_MAX_AGE_S):
+                raise ValueError(f'{side} input stale/future: ' + key)
         vector(human['arm'], 7)
         vector(human['hand'], 22)
         if not human.get('session'):
@@ -111,27 +130,40 @@ class DaggerAuthority:
             if not self.intervening:
                 self.intervention_id += 1
                 self.intervening = True
-                self.event('human_start', intervention_id=self.intervention_id)
+                self.event('human_start', intervention_id=self.intervention_id, sides=list(SIDES))
             self.mode = 'HOLDING'
-            self.event('takeover_applied')
-        elif command == 'hold':
-            if self.mode != 'HUMAN_LEFT':
+            self.event('takeover_applied', sides=list(SIDES))
+        elif command in ('hold', 'hold_left', 'hold_right'):
+            selected = list(SIDES) if command == 'hold' else [command.removeprefix('hold_')]
+            if not any(self.sides[side]['following'] for side in selected):
                 raise ValueError('Hold requires human following')
-            self.invalidate('operator hold')
-            self.mode = 'HOLDING'
-            self.event('human_hold')
-        elif command == 'follow':
-            if self.mode != 'HOLD':
+            self.generation += 1
+            self.reason = 'operator hold'
+            # Freeze only the requested side; the other side retains its anchor.
+            for side in selected:
+                arm, hand = SIDE_SLICES[side]
+                self.hold[arm], self.hold[hand] = self.last[arm], self.last[hand]
+                self.sides[side].update(following=False, hold_since=None,
+                                       hold_confirmed=False, previous_feedback=None)
+            self._human_mode()
+            self.event('human_hold', sides=selected)
+        elif command in ('follow', 'follow_left', 'follow_right'):
+            side = 'right' if command == 'follow_right' else 'left'
+            state = self.sides[side]
+            if (self.mode not in ('HOLD', 'HOLDING', *HUMAN_MODES) or not self.intervening
+                    or not state['hold_confirmed'] or state['following']):
                 raise ValueError('Wait for measured hold and gateway admission')
-            if self.previous_feedback is None or np.max(np.abs(vector(measured)-self.previous_feedback)) > .005:
+            arm, hand = SIDE_SLICES[side]
+            part = slice(arm.start, hand.stop)
+            if state['previous_feedback'] is None or np.max(np.abs(vector(measured)[part]-state['previous_feedback'])) > .005:
                 raise ValueError('Measured hold changed; wait for stability again')
-            human = self.check_input(human, now)
-            self.anchor = vector(measured)[:7]
-            self.input_anchor = vector(human['arm'], 7)
-            self.input_session = human['session']
-            self.mode = 'HUMAN_LEFT'
+            source = self.check_input(human, now, side)
+            state.update(anchor=vector(measured)[arm], input_anchor=vector(source['arm'], 7),
+                         input_session=source['session'], following=True, hold_confirmed=False)
+            self._human_mode()
             self.source_lost_at = None
-            self.event('human_follow')
+            self.lost_sides.clear()
+            self.event('human_follow', sides=[side])
         elif command == 'resume':
             if self.mode != 'HOLD':
                 raise ValueError('Hold and confirm stability before resuming policy')
@@ -157,7 +189,7 @@ class DaggerAuthority:
         if generation != self.generation or self.mode not in ('POLICY', 'RESUMING'):
             return False
         if self.intervening:
-            self.event('human_end', intervention_id=self.intervention_id, reason='policy restored')
+            self.event('human_end', intervention_id=self.intervention_id, reason='policy restored', sides=list(SIDES))
             self.pending_intervention_end = True
         self.mode, self.stage, self.prompt = 'POLICY', stage, prompt
         self.event('policy_applied')
@@ -166,48 +198,59 @@ class DaggerAuthority:
     def step(self, measured, human, *, gateway_ok, now=None):
         now = self.clock() if now is None else now
         measured = vector(measured)
-        try:
-            self.check_input(human, now)
-            self.input_ready, self.input_error = True, ''
-        except (ValueError, KeyError, TypeError) as error:
-            self.input_ready, self.input_error = False, str(error)
-        if self.mode == 'HUMAN_LEFT':
-            if not self.input_ready or human['session'] != self.input_session:
-                self.invalidate('human source lost/restarted; explicit follow required')
-                self.mode = 'HOLDING'
-                self.source_lost_at = now
-                self.event('input_lost', reason=self.input_error or 'input session restarted')
-            else:
-                sensitivity = vector(human['sensitivity'], 7)
-                caps = vector(human['max_delta'], 7)
-                if np.any(sensitivity <= 0) or np.any(sensitivity > 2.2) or np.any(caps <= 0):
-                    raise ValueError('Invalid GELLO mapping')
-                target = self.hold.copy()
-                target[:7] = self.anchor + np.clip((vector(human['arm'], 7)-self.input_anchor)*sensitivity, -caps, caps)
-                target[7:29] = vector(human['hand'], 22)
-                return target
+        for side, state in self.sides.items():
+            try:
+                self.check_input(human, now, side)
+                state.update(input_ready=True, input_error='')
+            except (ValueError, KeyError, TypeError) as error:
+                state.update(input_ready=False, input_error=str(error))
+        self.input_ready = self.sides['left']['input_ready']  # Legacy left-only status.
+        self.input_error = self.sides['left']['input_error']
+        lost = [side for side, state in self.sides.items() if state['following'] and
+                (not state['input_ready'] or self.check_input(human, now, side)['session'] != state['input_session'])]
+        if lost:
+            self.invalidate('human source lost/restarted; explicit follow required')
+            self.mode = 'HOLDING'
+            self.source_lost_at = now
+            self.lost_sides = set(lost)
+            self.event('input_lost', sides=lost, reason='; '.join(
+                self.sides[side]['input_error'] or f'{side} input session restarted' for side in lost))
         if self.source_lost_at is not None:
-            if self.input_ready:
+            if all(self.sides[side]['input_ready'] for side in self.lost_sides or {'left'}):
                 # Recovery grants no following authority. Operator must follow again.
                 self.source_lost_at = None
+                self.lost_sides.clear()
             elif now - self.source_lost_at > 1.5:
                 raise RuntimeError('Human input unavailable for 1.5s; stopped')
-        if self.mode in ('HOLDING', 'HOLD'):
-            stable = (gateway_ok and np.max(np.abs((measured-self.hold)[np.r_[0:7,29:36]])) <= .05
-                      and self.previous_feedback is not None
-                      and np.max(np.abs(measured-self.previous_feedback)) <= .005)
-            self.previous_feedback = measured.copy()
-            if stable:
-                if self.hold_since is None:
-                    self.hold_since = now
-                if self.mode == 'HOLDING' and now-self.hold_since >= .5:
-                    self.mode = 'HOLD'
-                    self.event('hold_confirmed', basis='gateway_admitted_and_measured_stable')
-            else:
-                self.hold_since = None
-                if self.mode == 'HOLD':
-                    self.mode = 'HOLDING'
-        return self.hold.copy()
+        target = self.hold.copy()
+        if self.mode in ('HOLDING', 'HOLD', *HUMAN_MODES):
+            before = self.mode
+            for side, state in self.sides.items():
+                arm, hand = SIDE_SLICES[side]
+                part = slice(arm.start, hand.stop)
+                if state['following']:
+                    source = self.check_input(human, now, side)
+                    sensitivity, caps = vector(source['sensitivity'], 7), vector(source['max_delta'], 7)
+                    if np.any(sensitivity <= 0) or np.any(sensitivity > 2.2) or np.any(caps <= 0):
+                        raise ValueError('Invalid GELLO mapping')
+                    target[arm] = state['anchor'] + np.clip(
+                        (vector(source['arm'], 7)-state['input_anchor'])*sensitivity, -caps, caps)
+                    target[hand] = vector(source['hand'], 22)
+                    continue
+                stable = (gateway_ok and np.max(np.abs(measured[arm]-self.hold[arm])) <= .05
+                          and state['previous_feedback'] is not None
+                          and np.max(np.abs(measured[part]-state['previous_feedback'])) <= .005)
+                state['previous_feedback'] = measured[part].copy()
+                if stable:
+                    if state['hold_since'] is None:
+                        state['hold_since'] = now
+                    state['hold_confirmed'] = now-state['hold_since'] >= .5
+                else:
+                    state.update(hold_since=None, hold_confirmed=False)
+            self._human_mode()
+            if self.mode == 'HOLD' and before != 'HOLD':
+                self.event('hold_confirmed', basis='gateway_admitted_and_measured_stable', sides=list(SIDES))
+        return target
 
     def commit(self, command, measured, *, sequence, stamp_ns, phase, gateway_sequence, dispatch_timing=None):
         self.last = vector(command)
@@ -221,7 +264,8 @@ class DaggerAuthority:
         if not self.intervening:
             self.recorded_intervention = False
         owners = (['policy']*4 if self.mode == 'POLICY' and phase != 'waiting_prediction' else
-                  ['human', 'human', 'hold', 'hold'] if self.mode == 'HUMAN_LEFT' else ['hold']*4)
+                  [owner for side in SIDES for owner in
+                   (['human']*2 if self.sides[side]['following'] else ['hold']*2)])
         frame = dict(schema='sharpa.dagger.frame.v1', run_id=self.run_id, sequence=sequence, frame_index=self.frame_index,
                      source_timestamp_ns=stamp_ns, monotonic_ns=time.monotonic_ns(),
                      generation=self.generation, mode=self.mode, phase=phase,
@@ -244,7 +288,7 @@ class DaggerAuthority:
             self.emit(dict(schema='sharpa.dagger.event.v1', event='human_end',
                            run_id=self.run_id, intervention_id=self.intervention_id,
                            generation=self.generation, sequence=self.sequence,
-                           monotonic_ns=time.monotonic_ns(), reason=reason, incomplete=True))
+                           monotonic_ns=time.monotonic_ns(), reason=reason, sides=list(SIDES), incomplete=True))
         self.emit(dict(schema='sharpa.dagger.event.v1',event='run_end',run_id=self.run_id,
                        sequence=self.sequence,frame_index=self.frame_index,monotonic_ns=time.monotonic_ns(),reason=reason))
         self.mode = 'STOPPED'

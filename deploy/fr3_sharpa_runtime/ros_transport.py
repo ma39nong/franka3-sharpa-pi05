@@ -13,7 +13,7 @@ from . import config
 from .action_adapter import SharpaActionAdapter
 from .feedback import ROSFeedbackProvider
 from .preflight import execute_preflight
-from .ros_observation import MAX_AGE_NS
+from .joint_timing import JOINT_MAX_AGE_NS as MAX_AGE_NS
 from .protocol import (
     DT_NS, FR3_POLICY_NAMES, LEFT_FR3_SLICE, RIGHT_FR3_SLICE,
     SHARPA_JOINT_NAMES, as_finite_action_chunk,

@@ -11,6 +11,7 @@ from collections import deque
 import numpy as np
 
 from .protocol import SHARPA_JOINT_NAMES
+from .joint_timing import JOINT_FEEDBACK_KEYS, JOINT_MAX_AGE_NS
 
 TOPICS = {
     "left_arm": "/left/franka/joint_states",
@@ -44,11 +45,13 @@ def timing_issues(entries, now_ros, now_mono):
     stamps = []
     for key, (message, received) in entries.items():
         stamp = stamp_ns(message)
-        if not 0 <= now_mono - received <= MAX_AGE_NS:
+        max_age = JOINT_MAX_AGE_NS if key in JOINT_FEEDBACK_KEYS else MAX_AGE_NS
+        if not 0 <= now_mono - received <= max_age:
             issues.append(f"Stale received observation: {key}")
-        if stamp <= 0 or not 0 <= now_ros - stamp <= MAX_AGE_NS:
+        if stamp <= 0 or not 0 <= now_ros - stamp <= max_age:
             issues.append(f"Stale/future ROS timestamp: {key} (age={(now_ros-stamp)/1e6:.3f} ms)")
-        stamps.append(stamp)
+        if key not in JOINT_FEEDBACK_KEYS:
+            stamps.append(stamp)
     if stamps and max(stamps) - min(stamps) > MAX_SPREAD_NS:
         issues.append(f"Multimodal observation timestamps are not synchronized "
                       f"(span={(max(stamps)-min(stamps))/1e6:.3f} ms, limit={MAX_SPREAD_NS/1e6:.3f} ms)")
@@ -79,9 +82,12 @@ def select_aligned_observation(latest, histories, *, now_ros, now_mono):
     # A buffer cannot cure stale/future streams. Wait for genuine fresh updates.
     if any(not issue.startswith("Multimodal") for issue in issues):
         raise ValueError("; ".join(issues))
-    anchor = min(stamp_ns(message) for message, _ in latest.values())
+    anchor = min(stamp_ns(message) for key, (message, _) in latest.items() if key not in JOINT_FEEDBACK_KEYS)
     selected = {}
     for key in latest:
+        if key in JOINT_FEEDBACK_KEYS:
+            selected[key] = latest[key]
+            continue
         candidates = [entry for entry in histories[key]
                       if 0 < stamp_ns(entry[0]) <= anchor
                       and 0 <= now_ros - stamp_ns(entry[0]) <= MAX_AGE_NS
@@ -184,7 +190,8 @@ class ObservationProvider:
         self.latest[key] = entry
         history = self.histories[key]
         history.append(entry)
-        while history and now - history[0][1] > MAX_AGE_NS:
+        max_age = JOINT_MAX_AGE_NS if key in JOINT_FEEDBACK_KEYS else MAX_AGE_NS
+        while history and now - history[0][1] > max_age:
             history.popleft()
         if key.startswith("cam"):
             stamp = stamp_ns(message)

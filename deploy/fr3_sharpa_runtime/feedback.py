@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from collections import deque
 import threading
 import time
 
 import numpy as np
 
-from .ros_observation import MAX_AGE_NS, MAX_SPREAD_NS, TOPICS, ordered_state, stamp_ns
+from .ros_observation import TOPICS, ordered_state, stamp_ns
+from .joint_timing import JOINT_MAX_AGE_NS as MAX_AGE_NS
 
 FEEDBACK_KEYS = ("left_arm", "left_hand", "right_arm", "right_hand")
 FEEDBACK_TOPICS = {key: TOPICS[key] for key in FEEDBACK_KEYS}
@@ -35,17 +35,6 @@ class LiveFeedback:
             if not 0 <= now_monotonic_ns - received <= MAX_AGE_NS:
                 raise ValueError(f"Stale/future received feedback: {FEEDBACK_TOPICS[key]}; "
                                  f"receipt_age_ms={(now_monotonic_ns-received)/1e6:.3f}")
-        if max(self.ros_stamps_ns) - min(self.ros_stamps_ns) > MAX_SPREAD_NS:
-            span = (max(self.ros_stamps_ns) - min(self.ros_stamps_ns)) / 1e6
-            details = ", ".join(
-                f"{FEEDBACK_TOPICS[key]} source_age_ms={(now_ros_ns-stamp)/1e6:.3f}"
-                f" receipt_age_ms={(now_monotonic_ns-received)/1e6:.3f}"
-                for key, stamp, received in zip(
-                    FEEDBACK_KEYS, self.ros_stamps_ns, self.received_monotonic_ns, strict=True
-                )
-            )
-            raise ValueError(f"Live feedback timestamps are not synchronized: span_ms={span:.3f}, "
-                             f"limit_ms={MAX_SPREAD_NS/1e6:.3f}; {details}")
 
 
 class FeedbackCache:
@@ -55,7 +44,6 @@ class FeedbackCache:
         self.lock = threading.RLock()
         self.latest = {}
         self.errors = {}
-        self.histories = {key: deque(maxlen=256) for key in FEEDBACK_KEYS}
 
     def update(self, key: str, message, received_monotonic_ns: int) -> None:
         if key not in FEEDBACK_KEYS:
@@ -69,13 +57,11 @@ class FeedbackCache:
         except (ValueError, TypeError, AttributeError) as error:
             with self.lock:
                 self.latest.pop(key, None)
-                self.histories[key].clear()
                 self.errors[key] = str(error)
             return
         with self.lock:
             entry = (values, stamp, received_monotonic_ns)
             self.latest[key] = entry
-            self.histories[key].append(entry)
             self.errors.pop(key, None)
 
     def snapshot(self, *, now_ros_ns: int, now_monotonic_ns: int) -> LiveFeedback:
@@ -84,7 +70,6 @@ class FeedbackCache:
             if missing:
                 raise ValueError(f"Missing/invalid live feedback: {missing}; errors={self.errors}")
             entries = [self.latest[key] for key in FEEDBACK_KEYS]
-            histories = [tuple(self.histories[key]) for key in FEEDBACK_KEYS]
 
         def assemble(entries):
             return LiveFeedback(
@@ -94,25 +79,6 @@ class FeedbackCache:
             )
 
         result = assemble(entries)
-        try:
-            result.validate_freshness(now_ros_ns=now_ros_ns, now_monotonic_ns=now_monotonic_ns)
-            return result
-        except ValueError as error:
-            if not str(error).startswith("Live feedback timestamps are not synchronized"):
-                raise
-            latest_error = error
-        anchor = min(entry[1] for entry in entries)
-        aligned = []
-        for history in histories:
-            candidates = [
-                entry for entry in history
-                if entry[1] <= anchor and 0 <= now_ros_ns - entry[1] <= MAX_AGE_NS
-                and 0 <= now_monotonic_ns - entry[2] <= MAX_AGE_NS
-            ]
-            if not candidates:
-                raise latest_error
-            aligned.append(max(candidates, key=lambda entry: entry[1]))
-        result = assemble(aligned)
         result.validate_freshness(now_ros_ns=now_ros_ns, now_monotonic_ns=now_monotonic_ns)
         return result
 

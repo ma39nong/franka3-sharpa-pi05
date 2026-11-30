@@ -35,7 +35,7 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 #qualityDialog{width:660px}#qualityDialog::backdrop{background:rgb(19 43 56 / 40%)}#qualityDialog .grade-buttons button{flex:1;min-height:52px}dialog{border:0;border-radius:10px;width:760px;max-width:95vw}#entries{height:350px;overflow:auto}#entries button{display:block;background:white;text-align:left;width:100%;border-bottom:1px solid #e5edf1}details{margin:11px 0}summary{cursor:pointer;font-weight:600}.preview{min-height:60px}
 @media(max-width:1100px){.dashboard-row{grid-template-columns:1fr}.logs pre{height:220px}header{padding:6px 18px}main{padding:14px}}
 @media(max-width:520px){.brand-logo{height:60px;width:220px}.card{padding:14px}.row{flex-wrap:wrap}.row>*{flex-basis:42%}}
-.dagger-controls{--dagger-column:calc((100% - 24px)/3);display:grid;grid-template-columns:repeat(2,var(--dagger-column)) calc(var(--dagger-column)/2);gap:12px;position:relative}.dagger-controls::after{content:"";position:absolute;left:calc(2*var(--dagger-column) + 24px);top:0;bottom:0;border-left:1px solid #b9c8d2;pointer-events:none}.dagger-controls button{width:100%;height:32px;white-space:normal;display:flex;align-items:center;justify-content:center;text-align:center;padding:4px}.dagger-controls button:nth-child(3n){transform:translateX(12px)}.task-stages{display:flex;gap:8px;flex-wrap:wrap}.task-stages .active{background:#087b75;color:white}.task-stages .pending{outline:2px solid #d69e36}.task-stages .passed{border-bottom:3px solid #7bb5b0}.task-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:6px}.task-layout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:16px}.task-layout>[hidden]{display:none}@media(max-width:1100px){.task-layout{grid-template-columns:minmax(0,1fr)}}#taskError{color:#b7352f}#dagger-panel{grid-column:2}@media(max-width:1100px){#dagger-panel{grid-column:1}}#qualityEvidence{white-space:pre-line;overflow-wrap:anywhere}.grade-buttons{margin-top:10px}.grade-buttons button[aria-pressed=true]{outline:2px solid #087b75}</style><header><div class="brand"><span class="brand-logo" role="img" aria-label="厘清智能"></span></div><span id="phase" class="badge">空闲</span></header>
+.dagger-controls{--dagger-column:calc((100% - 24px)/3);display:grid;grid-template-columns:repeat(2,var(--dagger-column)) calc(var(--dagger-column)/2);gap:12px;position:relative}.dagger-controls::after{content:"";position:absolute;left:calc(2*var(--dagger-column) + 24px);top:0;bottom:0;border-left:1px solid #b9c8d2;pointer-events:none}.dagger-controls button{width:100%;height:32px;white-space:normal;display:flex;align-items:center;justify-content:center;text-align:center;padding:4px}#daggerTakeover{grid-column:1 / span 2;grid-row:1}#daggerResume{grid-column:3;grid-row:1;transform:translateX(12px)}#daggerFollow{grid-column:1;grid-row:2}#daggerFollowRight{grid-column:2;grid-row:2}.task-stages{display:flex;gap:8px;flex-wrap:wrap}.task-stages .active{background:#087b75;color:white}.task-stages .pending{outline:2px solid #d69e36}.task-stages .passed{border-bottom:3px solid #7bb5b0}.task-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:6px}.task-layout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:16px}.task-layout>[hidden]{display:none}@media(max-width:1100px){.task-layout{grid-template-columns:minmax(0,1fr)}}#taskError{color:#b7352f}#dagger-panel{grid-column:2}@media(max-width:1100px){#dagger-panel{grid-column:1}}#qualityEvidence{white-space:pre-line;overflow-wrap:anywhere}.grade-buttons{margin-top:10px}.grade-buttons button[aria-pressed=true]{outline:2px solid #087b75}</style><header><div class="brand"><span class="brand-logo" role="img" aria-label="厘清智能"></span></div><span id="phase" class="badge">空闲</span></header>
 <main><section class="dashboard-row configuration" aria-label="部署配置与控制"><article class="card" id="weights-card"><h2>1 · 权重与代码</h2>
 <label>部署仓库目录</label><div class="path"><input id="repository"><button onclick="browse('repository')">选择目录</button></div>
 <div class="muted" id="repoInfo">选择本机部署目录，核对当前代码与权重配置。</div>
@@ -100,16 +100,15 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 <label><input id="dagger_tactile" type="checkbox" onchange="saveControlPreferences({dagger_tactile:this.checked});invalidate()"> 录制双手触觉</label>
 <p class="muted">头部与腕部深度首次默认勾选，可分别选择；腕部包含左右两路。触觉首次默认关闭。启用后必须收到对应传感器数据；触觉包含双手十指的原图、形变图与六维力。</p>
 </details>
-<p class="muted">左臂＋左手由人接管，右侧保持。同一控制服务持续运行；恢复策略会重新观测与推理。</p>
+<p class="muted">双侧接管后主动保持；左臂＋左手、右臂＋右手可分别开始跟随。同一控制服务持续运行；恢复策略会重新观测与推理。</p>
 <div id="daggerStatus" class="notice" role="status">未启用 DAgger</div>
 <div class="dagger-controls" aria-label="DAgger 操作台">
-<button id="daggerTakeover" onclick="daggerCommand('takeover')" disabled>接管左侧</button>
-<button id="daggerTakeoverRight" disabled title="暂未实现">接管右侧</button>
+<button id="daggerTakeover" onclick="daggerCommand('takeover')" disabled title="Space：双侧接管；接管期间再次踩下恢复策略">接管双侧</button>
 <button id="daggerResume" class="primary" onclick="daggerCommand('resume')" disabled>恢复策略</button>
 <button id="daggerFollow" title="A 踏板切换左侧跟随／保持" onclick="toggleFollowing()" disabled>左侧开始跟随</button>
-<button id="daggerFollowRight" disabled title="C 踏板预留，暂未实现">右侧开始跟随</button>
+<button id="daggerFollowRight" onclick="toggleFollowing('right')" disabled title="C 踏板切换右侧跟随／保持">右侧开始跟随</button>
 </div>
-<p class="muted">Space 踏板切换左侧接管／恢复策略；L 踏板开始当前阶段，再踩一次停止执行。A 踏板切换左侧跟随／保持，C 踏板为右侧跟随预留。恢复策略前自动停止跟随并等待保持确认。请让部署页面获得焦点，编辑输入框或弹窗打开时踏板停用，长踩只触发一次。</p><div id="daggerError" class="error" role="alert"></div>
+<p class="muted">Space 踏板切换双侧接管／恢复策略；L 踏板开始当前阶段，再踩一次停止执行。A 踏板切换左侧跟随／保持，C 踏板切换右侧跟随／保持。未开始跟随的一侧保持使能并持续保持原目标。恢复策略前自动停止跟随并等待保持确认。请让部署页面获得焦点，编辑输入框或弹窗打开时踏板停用，长踩只触发一次。</p><div id="daggerError" class="error" role="alert"></div>
 <label for="qualityNote">最近一条录制的批注（可选）</label><textarea id="qualityNote" rows="2" maxlength="2000" placeholder="填写最近一次录制的批注"></textarea>
 <div class="actions" style="margin-top:10px"><button id="submitQualityNote" onclick="submitQualityNote()" disabled>提交批注</button></div>
 <p id="qualityNoteStatus" class="muted" role="status" aria-live="polite"></p>
@@ -144,115 +143,144 @@ const fields=['repository','checkpoint','mode','initialization','speed','steps',
 function config(){let c={};for(let f of fields)c[f]=['record','recovery_confirmed','dagger','dagger_head_depth','dagger_wrist_depth','dagger_tactile'].includes(f)?$(f).checked:['steps','rounds','train_rtc_max_delay','rtc_initial_delay_steps'].includes(f)?Number($(f).value):$(f).value;return c}
 function daggerChanged(){if($('dagger').checked)$('record').checked=true;invalidate()}
 let daggerState=null,daggerPending=false;
-let followBusy=false,followIntent=null;
+let followBusy=false;
+const followIntents={left:null,right:null};
+let followWorker=null,resumeIntent=false;
+const humanModes=['HUMAN_LEFT','HUMAN_RIGHT','HUMAN_BOTH'];
+function daggerSide(d,side){
+ return d?.sides?.[side]||{following:d?.mode==='HUMAN_BOTH'||d?.mode==='HUMAN_'+side.toUpperCase(),
+  hold_confirmed:d?.mode==='HOLD',input_ready:side==='left'&&d?.input_ready,input_error:''};
+}
 function renderDagger(d){
  if(d&&daggerState&&d.run_id===daggerState.run_id&&
   (d.generation<daggerState.generation||d.generation===daggerState.generation&&d.sequence<daggerState.sequence))return;
  daggerState=d;const mode=d?.mode,valid=executionActive&&!daggerPending&&!d?.communication_error;
- const labels={STARTING:'准备中',IDLE:'保持，等待开始阶段',POLICY:'策略执行',HOLDING:'等待实测保持确认',HOLD:'保持已确认',HUMAN_LEFT:'左臂＋左手人工跟随，右侧保持',RESUMING:'等待新观测和新策略',STOPPED:'已结束'};
- $('daggerStatus').textContent=d?[labels[mode]||mode,d.intervention_id?'接管编号 '+d.intervention_id:'',d.input_ready?'左侧输入就绪':d.input_error||'',d.reason||''].filter(Boolean).join(' · '):'未启用 DAgger';
+ const labels={STARTING:'准备中',IDLE:'保持，等待开始阶段',POLICY:'策略执行',HOLDING:'等待实测保持确认',HOLD:'双侧主动保持已确认',HUMAN_LEFT:'左侧人工跟随，右侧主动保持',HUMAN_RIGHT:'右侧人工跟随，左侧主动保持',HUMAN_BOTH:'双侧人工跟随',RESUMING:'等待新观测和新策略',STOPPED:'已结束'};
+ const inputs=['left','right'].map(side=>{const v=daggerSide(d,side);return (side==='left'?'左侧':'右侧')+(v.input_ready?'输入就绪':v.input_error||'输入未就绪')});
+ $('daggerStatus').textContent=d?[labels[mode]||mode,d.intervention_id?'接管编号 '+d.intervention_id:'',...inputs,d.reason||''].filter(Boolean).join(' · '):'未启用 DAgger';
  $('daggerTakeover').disabled=!valid||!['POLICY','RESUMING'].includes(mode);
- const followValid=executionActive&&(!d?.communication_error||mode==='HUMAN_LEFT'||followBusy)&&(!daggerPending||followBusy);
- $('daggerFollow').disabled=!followValid||!(followBusy||mode==='HUMAN_LEFT'||['HOLD','HOLDING'].includes(mode)&&d?.input_ready);
- $('daggerFollow').textContent=followBusy?(followIntent?.want?'取消跟随':'左侧开始跟随'):
-  mode==='HUMAN_LEFT'?'左侧保持':'左侧开始跟随';
- $('daggerResume').disabled=!valid||!['HOLD','HOLDING','HUMAN_LEFT'].includes(mode);
+ for(const side of ['left','right']){
+  const state=daggerSide(d,side),intent=followIntents[side],button=$(side==='left'?'daggerFollow':'daggerFollowRight');
+  const canControl=executionActive&&!resumeIntent&&(!daggerPending||followBusy)&&(!d?.communication_error||state.following);
+  button.disabled=!canControl||!(intent||state.following||['HOLD','HOLDING',...humanModes].includes(mode)&&state.input_ready);
+  const label=side==='left'?'左侧':'右侧';
+  button.textContent=intent?(intent.want?'取消'+label+'跟随':label+'开始跟随'):state.following?label+'保持':label+'开始跟随';
+ }
+ $('daggerResume').disabled=!executionActive||resumeIntent||daggerPending&&!followBusy||!!d?.communication_error||!['HOLD','HOLDING',...humanModes].includes(mode);
  if(d?.communication_error)$('daggerError').textContent=d.communication_error;
 }
-function toggleFollowing(){
- if(!daggerState||!executionActive||daggerPending&&!followBusy)return;
- if(daggerState.communication_error&&!followBusy&&daggerState.mode!=='HUMAN_LEFT')return;
- return setFollowing(followBusy?!followIntent.want:daggerState.mode!=='HUMAN_LEFT');
+function toggleFollowing(side='left'){
+ if(!daggerState||!executionActive||resumeIntent||daggerPending&&!followBusy)return;
+ const current=daggerSide(daggerState,side);
+ if(daggerState.communication_error&&!current.following)return;
+ return setFollowing(followIntents[side]?!followIntents[side].want:!current.following,side);
 }
-async function setFollowing(want){
- if(!daggerState||!executionActive||daggerState.communication_error&&want&&!followBusy)return;
- if(followBusy){followIntent.want=want;followIntent.deadline=Date.now()+6000;renderDagger(daggerState);return}
- if(daggerPending)return;
+function setFollowing(want,side='left'){
+ if(!['left','right'].includes(side)||!daggerState||!executionActive||resumeIntent||daggerPending&&!followBusy)return;
+ if(daggerState.communication_error&&want)return;
+ followIntents[side]={want,deadline:Date.now()+6000};
+ if(!followWorker){
+  followBusy=true;daggerPending=true;
+  followWorker=runFollowIntents().finally(()=>{
+   followBusy=false;followWorker=null;
+   followIntents.left=followIntents.right=null;
+   if(!resumeIntent)daggerPending=false;
+   renderDagger(daggerState);void refresh();
+  });
+ }
+ renderDagger(daggerState);
+ return followWorker;
+}
+async function runFollowIntents(){
  const runId=daggerState.run_id;
- const intent={want,deadline:Date.now()+6000};followIntent=intent;followBusy=true;daggerPending=true;
  let d=daggerState;
  const alive=()=>{if(!executionActive||daggerState?.run_id!==runId)throw Error('采集已结束或身份已变化，跟随操作已取消')};
  const status=async()=>{
-  const result=await api('dagger-status',undefined,1200);
+  alive();const result=await api('dagger-status',undefined,1200);alive();
   if(!result.execution_running||result.dagger?.run_id!==runId||result.dagger?.communication_error)
    throw Error('DAgger 通信失效或执行已结束，跟随操作已取消');
-  alive();d=result.dagger;renderDagger(d);
+  renderDagger(result.dagger);d=daggerState;
  };
- const send=async command=>{
-  alive();
+ const send=async(side,want)=>{
+  alive();const command=(want?'follow_':'hold_')+side;
   const result=await api('dagger-command',{command,run_id:runId,request_id:crypto.randomUUID(),expected_generation:d.generation},1500);
   alive();if(result.run_id!==runId)throw Error('DAgger 采集身份已变化');
-  d=result;renderDagger(d);
+  renderDagger(result);d=daggerState;
  };
- renderDagger(d);$('daggerError').textContent='';
+ $('daggerError').textContent='';
  try{
-  while(true){
-   alive();
-   if(!intent.want){
-    if(d.mode==='HUMAN_LEFT'){await send('hold');continue}
-    if(['HOLD','HOLDING'].includes(d.mode))break;
-    throw Error('当前已非人工跟随状态，请检查最新状态');
-   }
-   if(d.mode==='HUMAN_LEFT')break;
-   if(d.mode==='HOLDING'){
+  while(!resumeIntent){
+   alive();let waiting=false;
+   for(const side of ['left','right']){
+    if(resumeIntent)break;
+    const intent=followIntents[side];if(!intent)continue;
+    const state=daggerSide(d,side);
+    if(state.following===intent.want){if(followIntents[side]===intent)followIntents[side]=null;continue}
+    if(!['HOLD','HOLDING',...humanModes].includes(d.mode))throw Error('当前已非人工接管状态，请检查最新状态');
     if(Date.now()>=intent.deadline)throw Error('保持确认超时：跟随请求已取消，请检查设备后重新踩踏');
-    $('daggerError').textContent='等待实测保持确认；再次踩 A 或点击可取消本次跟随请求';
-    await new Promise(resolve=>setTimeout(resolve,50));await status();continue;
+    if(intent.want&&!state.input_ready)throw Error((side==='left'?'左侧':'右侧')+'人工输入尚未就绪，请检查后重新踩踏');
+    if(intent.want&&!state.hold_confirmed){waiting=true;continue}
+    try{await send(side,intent.want)}
+    catch(e){
+     if(!/Measured hold changed|Wait for measured hold and gateway admission/.test(e.message))throw e;
+     waiting=true;
+    }
    }
-   if(d.mode!=='HOLD'||!d.input_ready)throw Error('人工输入或保持尚未就绪，请检查后重新踩踏');
-   if(Date.now()>=intent.deadline)throw Error('保持确认超时：跟随请求已取消，请检查设备后重新踩踏');
-   try{await send('follow')}
-   catch(e){
-    // These explicit rejections grant no authority. Keep this bounded operator
-    // intent while the executor rechecks its existing measured-hold conditions.
-    if(!/Measured hold changed|Wait for measured hold and gateway admission/.test(e.message))throw e;
-    await new Promise(resolve=>setTimeout(resolve,50));await status();
-   }
+   if(!followIntents.left&&!followIntents.right)break;
+   if(resumeIntent)break;
+   if(waiting)$('daggerError').textContent='等待对应侧实测保持确认；再次踩对应踏板或点击可取消跟随请求';
+   await new Promise(resolve=>setTimeout(resolve,50));await status();
   }
   $('daggerError').textContent='';
  }catch(e){
-  // A failed start is never automatically retried. A queued cancellation may
-  // still stop a start that reached the executor before its HTTP reply failed.
+  // A lost acknowledgement may conceal an applied start. Honor queued stops only;
+  // never automatically retry an ambiguous start or carry it to another run.
   try{
    await status();
-   if(!intent.want&&d.mode==='HUMAN_LEFT')await send('hold');
-  }catch(_){
-   if(daggerState?.run_id===runId)renderDagger({...daggerState,communication_error:'跟随控制状态未确认，请先核对通信'});
-  }
+   if(!resumeIntent)for(const side of ['left','right'])
+    if(followIntents[side]?.want===false&&daggerSide(d,side).following)await send(side,false);
+  }catch(_){if(daggerState?.run_id===runId)renderDagger({...daggerState,communication_error:'跟随控制状态未确认，请先核对通信'})}
   $('daggerError').textContent=e.name==='AbortError'?'跟随控制请求超时，请核对最新状态；不会自动重新开始跟随':e.message;
- }finally{
-  followBusy=false;followIntent=null;daggerPending=false;renderDagger(daggerState);
-  void refresh();
  }
 }
 async function daggerCommand(command){
- if(command==='follow'||command==='hold')return setFollowing(command==='follow');
- if(!daggerState||daggerPending)return;
- let d=daggerState;const runId=d.run_id;daggerPending=true;renderDagger(d);
+ if(['follow','follow_left','follow_right','hold_left','hold_right'].includes(command))
+  return setFollowing(command.startsWith('follow'),command.endsWith('right')?'right':'left');
+ if(!daggerState||resumeIntent||daggerPending&&!(command==='resume'&&followBusy))return;
+ const runId=daggerState.run_id;
+ if(command==='resume'){
+  resumeIntent=true;followIntents.left=followIntents.right=null;
+  daggerPending=true;renderDagger(daggerState);
+  if(followWorker)await followWorker;
+ }
+ let d=daggerState;daggerPending=true;renderDagger(d);
+ const alive=()=>{if(!executionActive||daggerState?.run_id!==runId)throw Error('执行已结束或 DAgger 采集身份已变化，恢复已取消')};
+ const status=async()=>{
+  alive();const result=await api('dagger-status',undefined,1200);alive();
+  if(!result.execution_running||result.dagger?.run_id!==runId||result.dagger?.communication_error)
+   throw Error('执行已结束或 DAgger 通信失效，恢复已取消');
+  renderDagger(result.dagger);d=daggerState;
+ };
  const send=async action=>{
-  if(d.run_id!==runId)throw Error('DAgger 采集身份已变化，请重新操作');
-  const result=await api('dagger-command',{command:action,run_id:runId,request_id:crypto.randomUUID(),expected_generation:d.generation});
-  if(result.run_id!==runId)throw Error('DAgger 采集身份已变化');
-  d=result;renderDagger(d);
+  alive();const result=await api('dagger-command',{command:action,run_id:runId,request_id:crypto.randomUUID(),expected_generation:d.generation},1500);
+  alive();if(result.run_id!==runId)throw Error('DAgger 采集身份已变化，请重新操作');
+  renderDagger(result);d=daggerState;
  };
  try{
   $('daggerError').textContent='';
   if(command==='resume'){
-   if(d.mode==='HUMAN_LEFT')await send('hold');
+   await status();
+   if(humanModes.includes(d.mode))await send('hold');
    const deadline=Date.now()+6000;
    while(d.mode==='HOLDING'){
     if(Date.now()>=deadline)throw Error('保持确认超时，请检查状态后重新恢复策略');
-    await new Promise(resolve=>setTimeout(resolve,100));
-    const status=await api('status');
-    if(!status.execution_running||status.dagger?.run_id!==runId||status.dagger?.communication_error)
-     throw Error('执行已结束或 DAgger 通信失效，恢复已取消');
-    d=status.dagger;renderDagger(d);
+    await new Promise(resolve=>setTimeout(resolve,100));await status();
    }
    if(d.mode!=='HOLD')throw Error('当前状态无法恢复策略，请重新操作');
   }
   await send(command);
  }catch(e){$('daggerError').textContent=e.message}
- finally{daggerPending=false;renderDagger(daggerState);void refresh()}
+ finally{resumeIntent=false;daggerPending=false;renderDagger(daggerState);void refresh()}
 }
 let daggerPedalDown=false;
 function daggerPedalKey(event){
@@ -265,9 +293,9 @@ function daggerPedalKey(event){
  event.preventDefault();
  if(event.repeat||daggerPedalDown)return;
  daggerPedalDown=true;
- if(daggerPending||daggerState.communication_error)return;
+ if(daggerPending&&!followBusy||resumeIntent||daggerState.communication_error)return;
  const command=['POLICY','RESUMING'].includes(daggerState.mode)?'takeover':
-  ['HOLD','HOLDING','HUMAN_LEFT'].includes(daggerState.mode)?'resume':null;
+  ['HOLD','HOLDING',...humanModes].includes(daggerState.mode)?'resume':null;
  if(!command||$(command==='takeover'?'daggerTakeover':'daggerResume').disabled)return;
  daggerCommand(command);
 }
@@ -284,9 +312,9 @@ function followPedalKey(event){
  event.preventDefault();
  if(event.repeat||followPedalsDown.has(event.code))return;
  followPedalsDown.add(event.code);
- if(event.code==='KeyC')return;
- if($('daggerFollow').disabled)return;
- toggleFollowing();
+ const side=event.code==='KeyC'?'right':'left';
+ if($(side==='left'?'daggerFollow':'daggerFollowRight').disabled)return;
+ toggleFollowing(side);
 }
 document.addEventListener('keydown',followPedalKey);
 document.addEventListener('keyup',followPedalKey);

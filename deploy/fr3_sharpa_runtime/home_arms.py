@@ -144,7 +144,8 @@ def ros_home(path, task):
     from teleop_core.safety import LOWER_LIMITS, UPPER_LIMITS
 
     from . import config
-    from .ros_observation import MAX_AGE_NS, MAX_SPREAD_NS, TOPICS, ordered_state, stamp_ns
+    from .ros_observation import TOPICS, ordered_state, stamp_ns
+    from .joint_timing import JOINT_MAX_AGE_NS as MAX_AGE_NS, JOINT_MAX_AGE_S
     from .ros_transport import read_gateway_joint_speed, validate_gateway_admission
 
     arms, metadata = load_home(path, task)
@@ -168,14 +169,10 @@ def ros_home(path, task):
         now_mono = time.monotonic_ns()
         if set(samples) != {'left', 'right'}:
             raise ValueError('Waiting for both arm feedback topics')
-        stamps = []
         for side in ('left', 'right'):
             positions, stamp, received = samples[side]
             if not 0 <= now_ros - stamp <= MAX_AGE_NS or not 0 <= now_mono - received <= MAX_AGE_NS:
                 raise ValueError('Stale/future arm feedback: ' + side)
-            stamps.append(stamp)
-        if max(stamps) - min(stamps) > MAX_SPREAD_NS:
-            raise ValueError('Arm Home feedback is not synchronized')
         return np.concatenate((samples['left'][0], samples['right'][0]))
 
     try:
@@ -241,8 +238,8 @@ def ros_home(path, task):
                 raise RuntimeError('Another arm command publisher appeared during Home')
             if now - started > timeout:
                 raise TimeoutError('Arms did not reach and settle at Home')
-            if now - started > .2 and (not acknowledgement
-                    or now - acknowledgement['received'] > .2
+            if now - started > JOINT_MAX_AGE_S and (not acknowledgement
+                    or now - acknowledgement['received'] > JOINT_MAX_AGE_S
                     or acknowledgement['accepted'] != {'left', 'right'}
                     or acknowledgement['faults']
                     or acknowledgement['sequence'] < max(0, sequence - 4)):

@@ -12,6 +12,7 @@ import uuid
 import yaml
 
 from .recording import write_json
+from deploy.fr3_sharpa_runtime.joint_timing import JOINT_FEEDBACK_TOPICS, JOINT_MAX_AGE_S
 from .mcap_storage import McapEpisode, VIDEO_TYPE
 from .mcap_video import VideoEncoder
 
@@ -205,7 +206,8 @@ class Capture:
                     receipt = self.receipts.get(source)
                     if receipt is None: missing.append(source)
                     else:
-                        if not 0 <= now-receipt[0] < .2: stale.append(source)
+                        limit = JOINT_MAX_AGE_S if source in JOINT_FEEDBACK_TOPICS else .2
+                        if not 0 <= now-receipt[0] <= limit: stale.append(source)
                         if receipt[1] < 2: insufficient.append(source)
         return dict(ready=not (missing or stale or insufficient), missing=missing,
                     stale=stale, insufficient_progress=insufficient)

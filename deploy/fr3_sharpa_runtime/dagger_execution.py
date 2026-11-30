@@ -9,7 +9,7 @@ import signal
 import subprocess
 import time
 
-from .dagger import fresh_prediction_budget_s
+from .dagger import fresh_prediction_budget_s, HUMAN_MODES
 from .dagger_io import AuditWriter, rpc as dagger_rpc
 from .motion_worker import MotionWorker
 from .rtc_stream import RTCSettings, require_capabilities
@@ -148,7 +148,7 @@ def execute_dagger(args):
                     task.data['dagger_suspended'] = mode not in ('POLICY','RESUMING','IDLE') or (authority.get('intervention_id') is not None and mode != 'POLICY')
                     task.dagger_suspended = task.data['dagger_suspended']
                     task.data['inference_status'] = 'dagger_'+mode.lower()
-                    if generation != last_generation and mode in ('HOLDING','HOLD','HUMAN_LEFT'):
+                    if generation != last_generation and mode in ('HOLDING','HOLD',*HUMAN_MODES):
                         switch_boundary = switch_ticket = None
                         task.data['stage_version'] += 1
                         if task.data['active_stage']:

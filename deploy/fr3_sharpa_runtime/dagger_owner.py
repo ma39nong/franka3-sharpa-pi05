@@ -8,8 +8,9 @@ import time
 
 import numpy as np
 
-from .dagger import DaggerAuthority, vector, fresh_prediction_budget_s
-from .dagger_inputs import InputCache, InputPublishers, ARM_TOPIC, HAND_TOPIC, configuration
+from .joint_timing import JOINT_MAX_AGE_S
+from .dagger import DaggerAuthority, vector, fresh_prediction_budget_s, HUMAN_MODES, SIDE_SLICES
+from .dagger_inputs import InputCache, InputPublishers, INPUT_TOPICS, configuration
 from .dagger_io import AuditWriter, ControlChannel, OwnerCommands, FRAME_TOPIC, EVENT_TOPIC
 from .policy_prepare import target_chunk
 from .policy_execution import install_policy_rtc, policy_command, prepare_policy_actions
@@ -26,7 +27,7 @@ DISPATCH_MAX_LATE_PERIODS = 2
 
 
 def dispatch_period(mode):
-    return 1 / HUMAN_CONTROL_HZ if mode == 'HUMAN_LEFT' else DT_NS / 1e9
+    return 1 / HUMAN_CONTROL_HZ if mode in HUMAN_MODES else DT_NS / 1e9
 
 
 def dispatch_due(now, due, period, *, last_dispatch=None):
@@ -60,17 +61,25 @@ def smooth_follow_target(target, previous, measured, dt, *, size, speed_rad_s, g
     return np.clip(target, lower, upper)
 
 
-def smooth_left_hand_target(target, previous, measured, dt):
+def smooth_hand_target(target, previous, measured, dt, *, side):
     return smooth_follow_target(target, previous, measured, dt,
-        size=22, speed_rad_s=HUMAN_HAND_SPEED_RAD_S, group='left_sharpa')
+        size=22, speed_rad_s=HUMAN_HAND_SPEED_RAD_S, group=f'{side}_sharpa')
 
 
-def smooth_left_arm_target(target, previous, dt, speed_rad_s):
+def smooth_left_hand_target(target, previous, measured, dt):
+    return smooth_hand_target(target, previous, measured, dt, side='left')
+
+
+def smooth_arm_target(target, previous, dt, speed_rad_s):
     """Match GELLO's per-joint target velocity clipping during following."""
     target = vector(target, 7)
     previous = vector(previous, 7)
     step = speed_rad_s * dt
     return previous + np.clip(target - previous, -step, step)
+
+
+# Compatibility for existing offline callers.
+smooth_left_arm_target = smooth_arm_target
 
 
 def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway_speed, initial_request, session_id):
@@ -111,13 +120,11 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
         with ack_lock:
             ack.update(sequence=int(message.sequence), received=time.monotonic(),
                        accepted=list(message.accepted_sides), faults=list(message.faults))
-    subscriptions = [
-        node.create_subscription(JointState, ARM_TOPIC,
-            lambda m: inputs.receive('arm', m, node.get_clock().now().nanoseconds), 1),
-        node.create_subscription(JointState, HAND_TOPIC,
-            lambda m: inputs.receive('hand', m, node.get_clock().now().nanoseconds), 1),
-        node.create_subscription(ArmCommandStatus, '/teleop/arm_command_status', acknowledge, 30),
-    ]
+    subscriptions = [node.create_subscription(JointState, topic,
+        lambda m, side=side, kind=kind: inputs.receive(kind, m,
+            node.get_clock().now().nanoseconds, side=side), 1)
+        for side, topics in INPUT_TOPICS.items() for kind, topic in topics.items()]
+    subscriptions.append(node.create_subscription(ArmCommandStatus, '/teleop/arm_command_status', acknowledge, 30))
     limiter = RTCCommandLimiter(gateway_speed)
     control = ControlChannel(os.environ['SHARPA_DAGGER_SOCKET'], core)
     frames = None
@@ -188,7 +195,9 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
             current_operation = 'input_cache'
             human = inputs.snapshot()
             graph = publishers.snapshot()
-            if not graph['valid']:
+            if human is not None and 'sides' in graph and ('left' in human or 'right' in human):
+                human = {side: value if graph['sides'].get(side) else None for side, value in human.items()}
+            elif not graph['valid']:
                 human = None
             mark('input_cache_ms')
             timing['graph_query_ms'] = graph['query_ms']
@@ -205,10 +214,10 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
                     gateway = dict(ack)
                 now = time.monotonic()
                 ack_window = int(np.ceil(4 * policy_period / last_dispatch_period))
-                gateway_ok = (bool(gateway) and 0 <= now-gateway['received'] <= .2
+                gateway_ok = (bool(gateway) and 0 <= now-gateway['received'] <= JOINT_MAX_AGE_S
                     and set(gateway['accepted']) == {'left','right'} and not gateway['faults']
                     and gateway['sequence'] >= max(0, core.sequence-ack_window))
-                if now-first_tick > .2 and not gateway_ok:
+                if now-first_tick > JOINT_MAX_AGE_S and not gateway_ok:
                     raise RuntimeError('Missing/stale/rejected FR3 gateway acknowledgement: '+str(gateway))
                 target = core.step(current.state, human, gateway_ok=gateway_ok, now=now)
                 if core.generation != previous_generation:
@@ -384,34 +393,38 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
                     elif plan_done:
                         target = core.last.copy()
                         phase = 'waiting_prediction'
-                elif core.mode == 'HUMAN_LEFT':
+                elif core.mode in HUMAN_MODES:
                     phase = 'human_follow'
                     human_period = dispatch_period(core.mode)
                     elapsed = (human_period if last_human_tick is None
                                else max(human_period, now-last_human_tick))
-                    # GELLO permits retreat when engagement starts outside the soft range.
-                    lower = np.minimum(limiter.lower[:7]+mapping['margin'], current.state[:7])
-                    upper = np.maximum(limiter.upper[:7]-mapping['margin'], current.state[:7])
-                    target[:7] = np.clip(target[:7], lower, upper)
-                    target[:7] = smooth_left_arm_target(target[:7], core.last[:7], elapsed,
-                        min(mapping['arm_speed'], gateway_speed))
-                    target[LEFT_SHARPA_SLICE] = smooth_left_hand_target(
-                        target[LEFT_SHARPA_SLICE], core.last[LEFT_SHARPA_SLICE],
-                        current.state[LEFT_SHARPA_SLICE], elapsed)
-                if core.mode == 'HUMAN_LEFT':
+                    for side, state in core.sides.items():
+                        if not state['following']:
+                            continue
+                        arm, hand = SIDE_SLICES[side]
+                        selected = mapping[side] if side in mapping else mapping
+                        # Match each side's established GELLO soft range and independent velocity limit.
+                        lower = np.minimum(limiter.lower[arm]+selected['margin'], current.state[arm])
+                        upper = np.maximum(limiter.upper[arm]-selected['margin'], current.state[arm])
+                        target[arm] = np.clip(target[arm], lower, upper)
+                        target[arm] = smooth_arm_target(target[arm], core.last[arm], elapsed,
+                            min(selected['arm_speed'], gateway_speed))
+                        target[hand] = smooth_hand_target(target[hand], core.last[hand],
+                            current.state[hand], elapsed, side=side)
+                if core.mode in HUMAN_MODES:
                     last_human_tick = now
                 else:
                     last_human_tick = None
                 if core.mode == 'POLICY':
                     command = policy_command(core.last, target,
                         limiter=policy_limiter, arm_speed=gateway_speed)
-                elif core.mode == 'HUMAN_LEFT':
+                elif core.mode in HUMAN_MODES:
                     # Human targets already use independent joint velocity limits.
                     # Validate the transition without RTC's shared interpolation fraction.
                     command = policy_command(core.last, target)
                     execute_preflight(target_chunk(command), current,
                         now_ros_ns=node.get_clock().now().nanoseconds, now_monotonic_ns=time.monotonic_ns(),
-                        groups=('left_sharpa',))
+                        groups=tuple(f'{side}_sharpa' for side, state in core.sides.items() if state['following']))
                 else:
                     command = policy_command(core.last, target,
                         limiter=limiter, arm_speed=gateway_speed)

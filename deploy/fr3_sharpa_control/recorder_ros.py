@@ -9,6 +9,7 @@ import threading
 import time
 
 from .recording import write_json
+from deploy.fr3_sharpa_runtime.joint_timing import JOINT_FEEDBACK_TOPICS, JOINT_MAX_AGE_NS
 
 TOPICS = {
     "/cam0/color/image_raw": "sensor_msgs/msg/Image",
@@ -84,7 +85,8 @@ class BagCapture:
                     ages[topic] = None
                 else:
                     ages[topic] = (now - last) / 1_000_000
-                    if now - last > MAX_LAST_RECEIVE_AGE_NS:
+                    limit = JOINT_MAX_AGE_NS if topic in JOINT_FEEDBACK_TOPICS else MAX_LAST_RECEIVE_AGE_NS
+                    if now - last > limit:
                         stale.append(topic)
                 recent = self.recent_rx_monotonic_ns[topic]
                 # Sorting handles callbacks that entered before another thread but

@@ -22,11 +22,13 @@ def generate_launch_description():
         raise FileNotFoundError('Configure MANUS_NATIVE_LIBRARY / MANUS_CALIBRATION_DIRECTORY in gello docker/.env')
     driver = Node(package='manus_driver', executable='manus_driver', name='dagger_manus_input',
         parameters=[dict(use_fake_hardware=False, backend='native', native_library=native,
-                         calibration_directory=calibration, publish_left=True, publish_right=False)])
+                         calibration_directory=calibration, publish_left=True, publish_right=True)])
     retarget = Node(package='manus_sharpa_teleop', executable='retarget_node', name='dagger_sharpa_retarget',
-        parameters=[dict(enable_left=True, enable_right=False, backend='v4', max_input_age_s=.2,
-                         max_output_age_s=.2, left_command_topic='/dagger/input/left_hand')],
-        remappings=[('/sharpa/left/command','/dagger/input/left_hand')])
+        parameters=[dict(enable_left=True, enable_right=True, backend='v4', max_input_age_s=.25,
+                         max_output_age_s=.25, left_command_topic='/dagger/input/left_hand',
+                         right_command_topic='/dagger/input/right_hand')],
+        remappings=[('/sharpa/left/command','/dagger/input/left_hand'),
+                    ('/sharpa/right/command','/dagger/input/right_hand')])
     gello = ExecuteProcess(cmd=[sys.executable, '-m', 'deploy.fr3_sharpa_runtime.dagger_inputs'], output='screen')
     processes = [driver, retarget, gello]
     return LaunchDescription([*processes, *[
