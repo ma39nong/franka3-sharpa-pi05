@@ -191,7 +191,8 @@ def test_checkpoint_is_model_source_not_recording_id():
     with pytest.raises(ValueError):policy_identity({'run_id':'recording'})
 
 
-def test_capture_writes_checkpoint_source_and_real_intervention_index(episode,tmp_path):
+@pytest.mark.parametrize('takeovers',[1,3,4,5,12])
+def test_capture_writes_checkpoint_source_and_real_intervention_index(episode,tmp_path,takeovers):
     import yaml
     from .mcap_capture import Capture
     info=json.loads((episode/'episode.json').read_text())
@@ -204,14 +205,14 @@ def test_capture_writes_checkpoint_source_and_real_intervention_index(episode,tm
     capture.active=True
     assert capture.writer.identity['source_id']=='/models/20000'
     assert capture.writer.identity['recording_id']==quality.read(directory)['run_id']
-    for i in (1,2):
+    for i in range(1,takeovers+1):
         event=json.dumps(dict(event='human_start',intervention_id=i,sides=['left','right']))
         capture.accept(channel,SimpleNamespace(data=event),i)
     capture.queue.put(None);capture.work()
     capture.started=1;capture.writer.start=1;capture.close()
     assert not capture.error
     result=json.loads((directory/'mcap/episode.json').read_text())
-    assert result['intervention_ids']==[1,2]
+    assert result['intervention_ids']==list(range(1,takeovers+1))
 
 
 def test_quality_version_history_and_fault_are_independent(tmp_path):

@@ -489,7 +489,7 @@ function renderDaggerAnnotation(row){
  $('annotationNote').value=row.note||'';
  const ids=row.intervention_ids,box=$('annotationInterventions');box.replaceChildren();
  $('annotationFields').hidden=!row.archive;$('annotationFields').disabled=!row.archive;
- $('annotationHint').textContent=Array.isArray(ids)?(ids.length?'每次接管选一个原因即可。任务失败也可以评 A，质量等级只看录制和操作。':'本次没有人工接管，只需选择任务结果和质量等级。'):'这条历史录制缺少接管记录，可以先保存任务结果和质量评价。';
+ $('annotationHint').textContent=Array.isArray(ids)?(ids.length?'本次共接管 '+ids.length+' 次，已按实际记录全部列出，不设次数上限。每次选一个原因，原因可以相同。':'本次没有人工接管，只需选择任务结果和质量等级。'):'这条历史录制缺少接管记录，可以先保存任务结果和质量评价。';
  for(const id of ids||[]){const label=document.createElement('label'),select=document.createElement('select');label.textContent='第 '+id+' 次接管的原因';select.dataset.interventionId=String(id);reviewSelect(select,options.reasons,(d.segments||[]).find(x=>x.intervention_id===id)?.failure_code||'');label.append(select);box.append(label)}
  reviewOutcomeChanged();
 }

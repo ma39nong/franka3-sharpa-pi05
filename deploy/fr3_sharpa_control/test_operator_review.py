@@ -80,6 +80,21 @@ def test_no_intervention_and_missing_legacy_index_are_distinct(run):
     assert missing['dagger']['segments'] is None and not complete
 
 
+@pytest.mark.parametrize('count',[0,1,3,4,5,12,100])
+def test_actual_takeover_count_is_preserved_without_a_fixed_slot_limit(run,count):
+    root,directory,_=run
+    identifiers=list(range(1,count+1))
+    write_json(directory/'recording.json',dict(status='COMPLETE',started_unix_ns=1,ended_unix_ns=2,intervention_ids=identifiers))
+    value=quality.read(directory)
+    data=dict(outcome='success',failure_code=None,segments=[
+        dict(intervention_id=i,failure_code='F99_other') for i in identifiers])
+    result=quality.rate(root,'2026-12-01/14.00',run_id=value['run_id'],expected_revision=0,grade='A',review=data)
+    assert result['intervention_ids']==identifiers
+    assert [row['intervention_id'] for row in result['annotation']['dagger']['segments']]==identifiers
+    saved=json.loads((quality.payload(directory)/'episode.json').read_text())
+    assert len(saved['dagger']['segments'])==count
+
+
 def test_engineering_configuration_is_snapshotted_not_inferred_at_review(run):
     _,directory,repo=run
     card=dict(BUILTIN,task_card_ref='actual_task@2',max_duration_s=150)
@@ -133,6 +148,15 @@ $('annotationResult').value='success';reviewOutcomeChanged();
 assert.equal(daggerAnnotationValue().failure_code,null);
 renderDaggerAnnotation({archive:{},intervention_ids:[],review_choices:choices});
 assert.equal($('annotationInterventions').children.length,0);
+// Build the real controls for each actual count, then round-trip every value.
+for(const count of [1,3,4,5,12,100]){
+ const ids=Array.from({length:count},(_,i)=>i+1);
+ renderDaggerAnnotation({archive:{},intervention_ids:ids,review_choices:choices});
+ assert.equal($('annotationInterventions').children.length,count);
+ assert.ok($('annotationHint').textContent.includes('共接管 '+count+' 次'));
+ for(const child of $('annotationInterventions').children)child.children[0].value='F01_pick_offset';
+ assert.deepEqual(daggerAnnotationValue().segments.map(x=>x.intervention_id),ids);
+}
 """
     result=subprocess.run([node,'-e',script],text=True,capture_output=True)
     assert result.returncode==0,result.stderr
