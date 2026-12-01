@@ -1,5 +1,7 @@
 # DAgger MCAP 保存
 
+2026-12-01 起的结构化任务标注、checkpoint 来源修复、v0.5 验收和独立 BC/RECAP 导出，见 [DAgger 数据闭环](DAGGER_DATA.md)。训练时必须执行逐部位动作掩码及窗口边界；旧的 JSONL 标签导出不等同于 MCAP 训练包转换。
+
 在 GUI 的「DAgger 数据保存设置」内选择 MCAP 或 rosbag。首次默认 MCAP，修改后通过既有 preferences 接口持久保存。仅 DAgger 使用此选项，普通部署继续使用既有 rosbag。执行期间不可修改。
 
 MCAP 是直接录制，不生成中间 sqlite bag。三路 RGB 使用原生大小 H.264，数值保持原生样本；控制循环不调用编码器。录制回合正常封口后在 `pending/episodeXX` 下形成 `data.mcap`、`metadata.yaml`、`episode.json`、`channel_stats.json`、`manifest.json`、`checksums.sha256`。评级后移动至 A/B/C/D 下同名 episode，批注作为 `data_quality.json` 保存并重新封装哈希。共享模型在 `assets/models/<hash>`、共享配置和标定在 `_shared/<hash>`。单独交付 episode 时须一起交付其引用的共享资产。

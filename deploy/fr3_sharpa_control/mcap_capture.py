@@ -148,7 +148,7 @@ class Capture:
         self.queue=queue.Queue(maxsize=256);self.worker=None;self.started=None;self.close_lock=threading.Lock();self.last_context=None;self.last_enqueued_context=None;self.compact=os.environ.get('SHARPA_COMPACT_RECORDS')=='1'
         self.camera_info_keys={};self.camera_info_repeats_omitted={}
         self.accepted_counts={ch['topic']:0 for ch in channels};self.queue_high_watermark=0
-        self.report={'status':'PREPARED','recording_format':'mcap','started_unix_ns':None}
+        self.report={'status':'PREPARED','recording_format':'mcap','started_unix_ns':None,'intervention_ids':[]}
         self.persist()
 
     def persist(self):
@@ -228,7 +228,11 @@ class Capture:
             episode_uid=uuid.uuid4().hex,session_id=self.profile['session_id'],recording_id=quality['run_id'],
             task_id=run.get('settings',{}).get('task_mode','deployment'),
             task_description=run.get('settings',{}).get('prompt') or 'Robot deployment',
-            source_type='dagger' if run.get('settings',{}).get('dagger') else 'deployment',source_id=quality['run_id'],end_reason='normal stop')
+            source_type='hg_dagger' if run.get('settings',{}).get('dagger') else 'eval',end_reason='operator_stop')
+        from .dagger_metadata import policy_identity
+        metadata_path=self.directory/'model_metadata.json'
+        identity.update(policy_identity(run,json.loads(metadata_path.read_text()) if metadata_path.exists() else None))
+        identity['intervention_ids']=self.report['intervention_ids']
         if any(ch.get('adapter')=='split_gateway_command' for ch in self.channels):
             identity['action_storage_layout']='four-joint-state-command-streams-v2'
             identity['action_semantics']={'arms':'gateway_validated_target','hands':'sdk_submitted_target'}
@@ -331,6 +335,14 @@ class Capture:
                     value=(recording_event(msg.data,rx) if topic=='/recording/events' else
                            {'data':json.dumps(native(msg))} if ch.get('adapter')=='diagnostic_event' else
                            None if self.serialize is not None else native(msg));stamp=rx
+                    if topic=='/recording/events':
+                        event=json.loads(value['data'])
+                        if event['event_type']=='human_start':
+                            from .dagger_metadata import intervention_ids
+                            identifiers=self.report['intervention_ids']
+                            identifiers.extend(intervention_ids([event]))
+                            if len(set(identifiers))!=len(identifiers):
+                                raise ValueError('Duplicate human_start intervention_id')
                 elif kind=='tf2_msgs/msg/TFMessage':
                     stamp=rx
                     if topic=='/tf_static' and self.profile.get('static_extrinsics'):

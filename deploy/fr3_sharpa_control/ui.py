@@ -110,6 +110,7 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 </div>
 <p class="muted">Space 踏板切换双侧接管／恢复策略；L 踏板开始当前阶段，再踩一次停止执行。A 踏板切换左侧跟随／保持，C 踏板切换右侧跟随／保持。未开始跟随的一侧保持使能并持续保持原目标。恢复策略前自动停止跟随并等待保持确认。请让部署页面获得焦点，编辑输入框或弹窗打开时踏板停用，长踩只触发一次。</p><div id="daggerError" class="error" role="alert"></div>
 <label for="qualityNote">最近一条录制的批注（可选）</label><textarea id="qualityNote" rows="2" maxlength="2000" placeholder="填写最近一次录制的批注"></textarea>
+<div class="actions"><button id="editDaggerAnnotation" onclick="editDaggerAnnotation()" disabled>填写／修改任务结果与接管原因</button></div>
 <div class="actions" style="margin-top:10px"><button id="submitQualityNote" onclick="submitQualityNote()" disabled>提交批注</button></div>
 <p id="qualityNoteStatus" class="muted" role="status" aria-live="polite"></p>
 <p id="qualityEvidence" class="notice" role="status">等待录制收尾。</p>
@@ -126,12 +127,21 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 <dialog id="qualityDialog" aria-labelledby="qualityTitle">
 <h2 id="qualityTitle">数据质量评价</h2>
 <p id="qualityEpisode" class="notice"></p><p id="qualityResult"></p>
+<fieldset id="annotationFields"><legend>任务结果与 DAgger 标注（与质量等级独立）</legend>
+<label>任务结果<select id="annotationResult"><option value="unknown">未知／未判断</option><option value="success">成功</option><option value="failure">失败</option></select></label>
+<label>结束类型<select id="annotationEnd"><option value="operator_stop">人工停止</option><option value="completed">任务完成</option><option value="abort_unrecoverable">无法恢复</option><option value="abort_safety">安全中止</option><option value="timeout">超时</option><option value="invalid">无效录制</option></select></label>
+<label>整段失败编码（仅失败时必填）<input id="annotationFailure" maxlength="104" placeholder="F02_left_pick_damage；不明填 F99_other"></label>
+<div class="row"><label>DAgger 轮次<input id="annotationRound" type="number" min="0" step="1" value="1"></label><label>场景<select id="annotationScene"><option>ID</option><option>OOD</option><option>replay</option></select></label></div>
+<label>操作员<input id="annotationOperator" maxlength="200" placeholder="op03"></label><label>任务卡 ID@版本<input id="annotationTaskCard" maxlength="200" placeholder="tomato_harvest@3"></label>
+<label>任务卡 YAML 路径<input id="annotationCardPath" placeholder="工作机上的任务卡路径；编码须已在卡内登记"></label>
+<div id="annotationInterventions"></div><p id="annotationHint" class="muted"></p>
+</fieldset>
 <p>请选择本次数据质量，点击后保存。</p>
 <div class="actions grade-buttons">
 <button id="gradeA" onclick="rateRecording('A')">A · 优等</button>
 <button id="gradeB" onclick="rateRecording('B')">B · 一般</button>
 <button id="gradeC" onclick="rateRecording('C')">C · 报错</button>
-<button id="gradeD" onclick="rateRecording('D')">D · 放弃</button>
+<button id="gradeD" onclick="rateRecording('D')">D · 无效</button>
 </div><p id="qualityDialogError" class="error" role="alert"></p>
 <div class="actions"><button onclick="closeQualityDialog()">稍后评价</button></div>
 </dialog>
@@ -460,19 +470,40 @@ function showQualityDialog(row,output=qualityOutput){
  $('qualityResult').textContent=failed?'本次采集异常退出，建议选择 C · 报错。 '+(row.execution.reason||row.recording_error||''):
   '本次采集已正常结束，请按实际数据质量评价。';
  $('qualityDialogError').textContent='';
+ renderDaggerAnnotation(row);
  for(const g of ['A','B','C','D'])$('grade'+g).disabled=false;
  $('gradeC').classList.toggle('primary',failed);
  $('qualityDialog').showModal();
 }
+function editDaggerAnnotation(){const row=selectedRecording();if(row?.can_rate)showQualityDialog(row)}
+function renderDaggerAnnotation(row){
+ const previous=qualityRows.find(r=>r.annotation),a=row.annotation||{},d=a.dagger||previous?.annotation?.dagger||{};
+ $('annotationResult').value=a.task_result||'unknown';$('annotationEnd').value=a.end_reason||'operator_stop';
+ $('annotationFailure').value=d.end_failure_code||'';$('annotationRound').value=d.round??1;
+ $('annotationScene').value=d.scenario_tag||'ID';$('annotationOperator').value=d.operator_id||'';$('annotationTaskCard').value=d.task_card_ref||'';
+ $('annotationCardPath').value=row.task_card_source_path||previous?.task_card_source_path||'';
+ const ids=row.intervention_ids,box=$('annotationInterventions');box.replaceChildren();
+ $('annotationFields').disabled=!row.archive||!Array.isArray(ids);
+ $('annotationHint').textContent=Array.isArray(ids)?'逐次原因与真实 human_start 编号对应；不明原因填 F99_other。策略失败仍可评 A。':'历史录制缺少接管索引，仍可评级；结构化标注需先核对原始事件。';
+ for(const id of ids||[]){const label=document.createElement('label'),input=document.createElement('input');label.textContent='接管 #'+id+' 的失败编码';input.dataset.interventionId=String(id);input.maxLength=104;input.placeholder='F01_left_pick_offset';input.value=(a.dagger?.segments||[]).find(x=>x.intervention_id===id)?.failure_code||'';label.append(input);box.append(label)}
+}
+function daggerAnnotationValue(){
+ if($('annotationFields').disabled)return undefined;
+ return {task_result:$('annotationResult').value,end_reason:$('annotationEnd').value,
+ dagger:{round:Number($('annotationRound').value),scenario_tag:$('annotationScene').value,operator_id:$('annotationOperator').value.trim(),task_card_ref:$('annotationTaskCard').value.trim(),end_failure_code:$('annotationFailure').value.trim()||null,
+ segments:Array.from($('annotationInterventions').querySelectorAll('input')).map(i=>({intervention_id:Number(i.dataset.interventionId),failure_code:i.value.trim()}))}};
+}
 function renderRecordingQuality(){
  const r=selectedRecording();
  $('qualityNote').disabled=qualityBusy||!r?.can_rate;
+ $('editDaggerAnnotation').disabled=qualityBusy||!r?.can_rate||!r?.archive;
  $('submitQualityNote').disabled=qualityBusy||!r?.can_rate||!r?.grade||!$('qualityNote').value.trim();
  $('submitQualityNote').textContent=qualityBusy?'保存中…':'提交批注';
  $('qualityEvidence').textContent=r?[
   r.archive_directory||r.directory,
   r.archive_pending?'等待后台导出完成后归档到 '+r.grade+'/':'',
   '执行：'+r.execution.outcome+' · 录制：'+r.recording_status+' · 评级：'+(r.grade?r.grade+' '+r.label:'待评价'),
+  r.annotation?'任务结果：'+r.annotation.task_result+' · 结束类型：'+r.annotation.end_reason+' · 轮次：'+r.annotation.dagger.round:'任务结果与接管原因：尚未结构化标注',
   r.note?'已保存批注：'+r.note:'',
   r.execution.reason||'',r.recording_error||'',r.archive_error?'归档失败，原数据保留：'+r.archive_error:'',...r.warnings
  ].filter(Boolean).join(String.fromCharCode(10)):'暂无已收尾的录制。';
@@ -501,7 +532,7 @@ async function rateRecording(grade){
  for(const g of ['A','B','C','D'])$('grade'+g).disabled=true;
  try{
   const note=selectedRecording()?.run_id===r.run_id?($('qualityNote').value.trim()||r.note):r.note;
-  await api('rate-recording',{output:review.output,relative:r.relative,run_id:r.run_id,expected_revision:r.revision,grade,note});
+  await api('rate-recording',{output:review.output,relative:r.relative,run_id:r.run_id,expected_revision:r.revision,grade,note,annotation:daggerAnnotationValue(),task_card_path:$('annotationCardPath').value.trim()||undefined});
   qualityBusy=false;closeQualityDialog();
  }catch(e){$('qualityDialogError').textContent=e.message}
  finally{
@@ -788,7 +819,7 @@ def server_for(root, *, port=8766):
                     from .quality import rate
                     result = rate(data["output"], data["relative"], run_id=data["run_id"],
                                   grade=data["grade"], note=data.get("note", ""),
-                                  expected_revision=data["expected_revision"])
+                                  expected_revision=data["expected_revision"],annotation=data.get('annotation'),task_card_path=data.get('task_card_path'))
                 elif self.path == "/api/stop":
                     result = controller.stop(operator_requested=True)
                 elif self.path == "/api/close-model":

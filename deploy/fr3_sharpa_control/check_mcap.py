@@ -7,6 +7,7 @@ import subprocess
 import sys
 import yaml
 from .mcap_storage import digest
+from .recording import write_json
 
 
 def main():
@@ -22,8 +23,12 @@ def main():
     target['event_types']=dict(unavailable=['unavailable'],forced_keyframe=['forced_idr'],clock=['clock'],interrupted=['interrupted'],recovery=['recovery'])
     (out/'target.yaml').write_text(yaml.safe_dump(target))
     (out/'runs.yaml').write_text(yaml.safe_dump(dict(runs=[dict(run_id=info['episode_uid'],scenario='S1',episode_dir=str(episode),shared_dir=str(shared))])))
-    raise SystemExit(subprocess.call([sys.executable,str(args.tools/'scripts/run_checks.py'),'check','--target',str(out/'target.yaml'),
-        '--runs',str(out/'runs.yaml'),'--out',str(out/'report')],env=os.environ.copy()))
+    code=subprocess.call([sys.executable,str(args.tools/'scripts/run_checks.py'),'check','--target',str(out/'target.yaml'),
+        '--runs',str(out/'runs.yaml'),'--out',str(out/'report')],env=os.environ.copy())
+    write_json(out/'dagger-format-validation.json',dict(schema='sharpa.mcap.format-validation.v1',
+        status='PASSED' if code==0 else 'FAILED',episode_uid=info['episode_uid'],
+        manifest_sha256=digest(episode/'manifest.json'),report=str(out/'report')))
+    raise SystemExit(code)
 
 
 if __name__=='__main__':main()

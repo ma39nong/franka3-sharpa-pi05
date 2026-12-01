@@ -53,7 +53,7 @@ class BagCapture:
         self.recent_rx_monotonic_ns = {topic: deque(maxlen=512) for topic in ALL_TOPICS}
         self.recording_started_monotonic_ns = None
         self.counts = {name: 0 for name in ALL_TOPICS}
-        self.report = {"status": "PREPARED", "topics": ALL_TOPICS, "started_unix_ns": None}
+        self.report = {"status": "PREPARED", "topics": ALL_TOPICS, "started_unix_ns": None, "intervention_ids": []}
         self.error = None
         self.stop_marker = stop_marker
 
@@ -120,6 +120,9 @@ class BagCapture:
                 serialized = serialize(message)
                 self.writer.write(topic, serialized, rx_ros_ns)
                 self.counts[topic] += 1
+                if topic == '/dagger/events':
+                    from .dagger_metadata import intervention_ids
+                    self.report['intervention_ids'].extend(intervention_ids([json.loads(message.data)]))
             except Exception as error:
                 self._fail(error)
 

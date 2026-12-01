@@ -14,7 +14,7 @@ import uuid
 
 from .recording import write_json, compact_run
 
-GRADES = {"A": "优等", "B": "一般", "C": "报错", "D": "放弃"}
+GRADES = {"A": "优等", "B": "一般", "C": "报错", "D": "无效"}
 FILE = "data_quality.json"
 RUN_PATH = re.compile(r"\d{4}-\d{2}-\d{2}/\d{2}\.\d{2}(?:-\d+)?")
 
@@ -84,6 +84,7 @@ def begin(directory, *, archive_parent=None, recording_format="rosbag"):
             storage = {"root": str(root), "episode": episode, "layout": "bag-episode-v1"}
         write_json(directory / FILE, {
             "archive": storage, "recording_format": recording_format,
+            "annotation_required": archive_parent is not None,
             "schema": "sharpa.recording-quality.v1", "run_id": uuid.uuid4().hex,
             "grade": None, "label": None, "note": "", "revision": 0, "history": [],
             "review_ready": False, "execution": {"outcome": "RUNNING"},
@@ -104,6 +105,16 @@ def save_quality(directory, value):
                 write_json(episode_path,episode)
         else:
             write_json(bag / FILE, value)
+        episode_path=bag/'episode.json'
+        if episode_path.exists():
+            episode=json.loads(episode_path.read_text())
+            episode['quality']=value
+            if value.get('annotation'):
+                episode.update(value['annotation'])
+                episode['annotation_revision']=value['revision']
+            if value.get('task_card_asset'):
+                episode.setdefault('assets',{})['task_card_ref']=value['task_card_asset']
+            write_json(episode_path,episode)
         if value.get("recording_format") == "mcap" and (bag / "manifest.json").is_file():
             from .mcap_storage import seal
             seal(bag, json.loads((bag / "manifest.json").read_text())["status"])
@@ -119,11 +130,10 @@ def finish(directory, *, outcome, reason, returncode, recorder_closed):
             "recorder_closed": bool(recorder_closed), "ended_unix_ns": time.time_ns(),
         })
         bag = payload(directory, value)
-        if value.get("recording_format") == "mcap" and (bag / "episode.json").is_file():
+        if (bag / "episode.json").is_file():
             episode = json.loads((bag / "episode.json").read_text())
-            episode["end_reason"] = reason
-            if outcome == "FAILED":
-                episode["task_result"] = "failure"
+            # A process/SDK error is not an operator judgment about task success.
+            episode["execution_stop_reason"] = reason
             write_json(bag / "episode.json", episode)
         save_quality(directory, value)
     archive_when_ready(directory)
@@ -252,6 +262,7 @@ def summary(directory):
                          else directory.resolve()) if storage else None
     archive_pending = bool(storage and value["grade"] and archive_directory.parent.name != value["grade"])
     return {**value, **postflight, "directory": str(directory),
+            "intervention_ids": recording.get('intervention_ids'),
             "archive_directory": str(archive_directory) if storage else None,
             "archive_pending": archive_pending, "recording_status": bag_status,
             "recording_error": recording.get("error"), "counts": recording.get("counts", {}),
@@ -284,9 +295,9 @@ def list_recordings(output, *, limit=100):
     return result
 
 
-def rate(output, relative, *, run_id, grade, note="", expected_revision):
+def rate(output, relative, *, run_id, grade, note="", expected_revision, annotation=None, task_card_path=None):
     if grade not in GRADES:
-        raise ValueError("请选择 A 优等、B 一般、C 报错或 D 放弃")
+        raise ValueError("请选择 A 优等、B 一般、C 报错或 D 无效")
     if not isinstance(note, str) or len(note) > 2000:
         raise ValueError("评级备注最多2000字")
     if type(expected_revision) is not int:
@@ -298,13 +309,63 @@ def rate(output, relative, *, run_id, grade, note="", expected_revision):
             raise ValueError("录制或评级版本已变化，请刷新后再保存")
         if not summary(directory)["can_rate"]:
             raise ValueError("录制尚未收尾或没有录制数据，暂不能评级")
+        if annotation is not None:
+            from .dagger_metadata import validate_annotation
+            identifiers=summary(directory)['intervention_ids']
+            if identifiers is None:
+                raise ValueError('历史录制缺少接管编号索引，需先从原始事件核对，不允许猜测编号')
+            value['annotation']=validate_annotation(annotation,identifiers)
+            import yaml
+            from .dagger_metadata import validate_codes
+            from .mcap_storage import digest
+            bag=payload(directory,value)
+            existing=value.get('task_card_asset')
+            card_path=(Path(task_card_path).expanduser().resolve() if task_card_path else
+                       (bag/existing['path']).resolve() if existing else None)
+            if card_path is None:
+                raise ValueError('请提供任务卡 YAML 路径，用登记表校验失败编码')
+            card=yaml.safe_load(card_path.read_text())
+            validate_codes(value['annotation'],card)
+            content=yaml.safe_dump(card,allow_unicode=True,sort_keys=True)
+            import hashlib
+            checksum=hashlib.sha256(content.encode()).hexdigest()
+            storage=value.get('archive')
+            root=Path(storage['root']) if storage else directory
+            target=root/'_shared/task-cards'/checksum/'configs/task_card.yaml'
+            target.parent.mkdir(parents=True,exist_ok=True)
+            if target.exists() and digest(target)!=checksum:
+                raise ValueError('已归档任务卡内容被改动')
+            if not target.exists():
+                temporary=target.with_name('.task-card-'+uuid.uuid4().hex)
+                try:
+                    with temporary.open('x') as stream:stream.write(content)
+                    os.replace(temporary,target)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            value['task_card_asset']={'path':os.path.relpath(target,bag.resolve()),'sha256':checksum}
+            value['task_card_source_path']=str(card_path)
+        if value.get('annotation_required') and not value.get('annotation'):
+            raise ValueError('本轮 DAgger 须填写任务结果与逐次接管原因后再分类')
+        if grade=='D' and value.get('annotation') and (value['annotation']['task_result']!='unknown' or value['annotation']['end_reason']!='invalid'):
+            raise ValueError('DAgger 的 D 仅用于无效录制（unknown / invalid），策略失败请按实际录制质量评级')
         event = {"grade": grade, "label": GRADES[grade], "note": note.strip(),
                  "revision": value["revision"] + 1, "rated_unix_ns": time.time_ns()}
+        if value.get('annotation'):
+            event['annotation']=value['annotation']
         value.update(event)
         value["history"].append(event)
         save_quality(directory, value)
     archive_when_ready(directory)
     return summary(directory)
+
+
+def annotate(output, relative, *, run_id, expected_revision, annotation):
+    directory=resolve_run(output,relative)
+    current=read(directory)
+    if not current.get('grade'):
+        raise ValueError('请先选择数据质量等级')
+    return rate(output,relative,run_id=run_id,grade=current['grade'],note=current.get('note',''),
+                expected_revision=expected_revision,annotation=annotation)
 
 
 def update_note(output, relative, *, run_id, note, expected_revision):
@@ -340,7 +401,8 @@ def previous_unclassified(output, *, previous=None):
             if not stamp:continue  # No actual episode gate opened.
             if latest is None or stamp>latest[0]:latest=(stamp,directory,value)
         except FileNotFoundError:continue
-    if latest is None or latest[2].get('grade') in GRADES:return None
+    if latest is None:return None
+    if latest[2].get('grade') in GRADES and (not latest[2].get('annotation_required') or latest[2].get('annotation')):return None
     _,directory,value=latest
     return dict(directory=str(directory),episode=(value.get('archive') or {}).get('episode',directory.name),run_id=value['run_id'])
 

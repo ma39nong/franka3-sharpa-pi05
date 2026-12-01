@@ -165,6 +165,22 @@ def compact_finalize(directory):
             if bag.is_dir():
                 episode_path = bag/'episode.json'
                 episode = json.loads(episode_path.read_text()) if episode_path.exists() else {'schema_version':2}
+                if value.get('annotation'):
+                    episode.update(value['annotation'])
+                    episode['annotation_revision']=value['revision']
+                if value.get('task_card_asset'):
+                    episode.setdefault('assets',{})['task_card_ref']=value['task_card_asset']
+                episode.setdefault('task_result','unknown')
+                episode.setdefault('end_reason','operator_stop')
+                episode['execution_stop_reason']=value.get('execution',{}).get('reason')
+                episode.setdefault('recording_id',value['run_id'])
+                episode.setdefault('source_type','hg_dagger' if value.get('archive') else 'eval')
+                episode['intervention_ids']=reports.get('recording.json',episode.get('run_summary',{}).get('recording.json',{})).get('intervention_ids',episode.get('intervention_ids'))
+                if value.get('recording_format')=='rosbag' and not episode.get('source_id'):
+                    from .dagger_metadata import policy_identity
+                    run=reports.get('run.json',episode.get('run_summary',{}).get('run.json',{}))
+                    if run.get('settings',{}).get('checkpoint'):
+                        episode.update(policy_identity(run,reports.get('model_metadata.json')))
                 episode.update(record_layout='compact-v1',quality=value,
                     run_summary={**episode.get('run_summary',{}),**reports},
                     diagnostics={**episode.get('diagnostics',{}),**diagnostics})
