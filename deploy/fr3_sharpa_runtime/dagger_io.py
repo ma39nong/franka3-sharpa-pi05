@@ -128,6 +128,9 @@ class ControlChannel:
         self.authority = authority
         self.lock, self.run_id = authority.lock, authority.run_id
         self.requests = queue.Queue(maxsize=32)
+        self.request_lock = threading.Lock()
+        self.inflight = {}
+        self.failure = None
         self.server = TaskServer(path, self)
 
     @property
@@ -146,7 +149,10 @@ class ControlChannel:
         reply = {}
         request = dict(command=command, fields=fields, done=done, reply=reply,
                        expires=time.monotonic()+.4)
-        self.requests.put_nowait(request)
+        with self.request_lock:
+            if self.failure is not None:
+                raise ValueError(self.failure)
+            self.requests.put_nowait(request)
         if not done.wait(.6):
             raise TimeoutError('DAgger executor did not confirm the request')
         if 'error' in reply:
@@ -164,6 +170,8 @@ class ControlChannel:
                 if time.monotonic() >= request['expires']:
                     raise ValueError('Expired DAgger request; authority unchanged')
                 self.authority.command(request['command'], measured=measured, human=human, **request['fields'])
+                with self.request_lock:
+                    self.inflight[id(request)] = request
                 pending.append(request)
             except Exception as error:
                 request['reply']['error'] = str(error)
@@ -172,10 +180,32 @@ class ControlChannel:
 
     def confirm(self, pending):
         for request in pending:
-            request['reply']['result'] = self.snapshot()
-            request['done'].set()
+            result = self.snapshot()
+            with self.request_lock:
+                if self.inflight.pop(id(request), None) is None:
+                    continue  # Already failed; never replace a rejection with success.
+                request['reply']['result'] = result
+                request['done'].set()
+
+    def fail(self, reason):
+        """Reject every unconfirmed request when the owner cannot commit its frame."""
+        with self.request_lock:
+            if self.failure is not None:
+                return
+            self.failure = 'DAgger 执行器未能完成指令下发：' + str(reason)
+            requests = list(self.inflight.values())
+            self.inflight.clear()
+            while True:
+                try:
+                    requests.append(self.requests.get_nowait())
+                except queue.Empty:
+                    break
+            for request in requests:
+                request['reply']['error'] = self.failure
+                request['done'].set()
 
     def close(self):
+        self.fail('执行器已结束，请求未确认；不会自动重新开始跟随')
         self.server.close()
 
 

@@ -14,7 +14,6 @@ from .dagger_inputs import InputCache, InputPublishers, INPUT_TOPICS, configurat
 from .dagger_io import AuditWriter, ControlChannel, OwnerCommands, FRAME_TOPIC, EVENT_TOPIC
 from .policy_prepare import target_chunk
 from .policy_execution import install_policy_rtc, policy_command, prepare_policy_actions
-from .preflight import FIRST_TARGET_LIMITS_RAD, execute_preflight
 from .protocol import DT_NS, LEFT_SHARPA_SLICE, RIGHT_SHARPA_SLICE
 from .ros_transport import RTCCommandLimiter, validate_action_ranges
 from .stage_handoff import StageTimeline as RTCTimeline, HandoffTrajectoryRejected
@@ -30,6 +29,11 @@ def dispatch_period(mode):
     return 1 / HUMAN_CONTROL_HZ if mode in HUMAN_MODES else DT_NS / 1e9
 
 
+def human_tick_elapsed(now, last_tick):
+    period = 1 / HUMAN_CONTROL_HZ
+    return period if last_tick is None else max(period, now-last_tick)
+
+
 def dispatch_due(now, due, period, *, last_dispatch=None):
     """Allow one isolated missed tick, then rebase instead of bursting to catch up."""
     gap_limit = (DISPATCH_MAX_LATE_PERIODS+1)*period
@@ -43,22 +47,21 @@ def dispatch_due(now, due, period, *, last_dispatch=None):
 
 
 def smooth_follow_target(target, previous, measured, dt, *, size, speed_rad_s, group):
-    """Bound human targets by both last dispatch and current measured feedback."""
+    """Slew from the last dispatched target without clamping to loaded feedback.
+
+    The normal MANUS/Sharpa path uses joint limits and SDK position control, not
+    a target/measurement lead bound. Contact may hold the measured joint away
+    from an enabled grip target; that must not prevent human following.
+    """
     target = vector(target, size)
     previous = vector(previous, size)
-    measured = vector(measured, size)
+    vector(measured, size)  # Retain finite feedback validation, never reset the target to it.
     if not np.isfinite(dt) or dt <= 0:
         raise ValueError('Human smoothing requires a positive finite tick duration')
     if not np.isfinite(speed_rad_s) or speed_rad_s <= 0:
         raise ValueError('Human smoothing requires a positive finite joint speed')
     step = speed_rad_s * dt
-    # Leave float32 rounding room inside the existing acquisition bound.
-    lead = FIRST_TARGET_LIMITS_RAD[group] - 1e-5
-    lower = np.maximum(previous - step, measured - lead)
-    upper = np.minimum(previous + step, measured + lead)
-    if np.any(lower > upper):
-        raise ValueError(f'{group} tracking error prevents a continuous human-follow command')
-    return np.clip(target, lower, upper)
+    return previous + np.clip(target-previous, -step, step)
 
 
 def smooth_hand_target(target, previous, measured, dt, *, side):
@@ -104,7 +107,19 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
         return value
     current = fresh()
     validate_action_ranges(target_chunk(current.state), check_slew=False)
-    core = DaggerAuthority(current.state, run_id=os.environ['SHARPA_DAGGER_RUN_ID'], emit=emit)
+    def validate_follow(side, source, measured):
+        hand = SIDE_SLICES[side][1]
+        elapsed = human_tick_elapsed(time.monotonic(), last_human_tick)
+        try:
+            candidate = core.last.copy()
+            candidate[hand] = smooth_hand_target(source['hand'], core.last[hand], measured[hand], elapsed, side=side)
+            policy_command(core.last, candidate)  # Same range/slew validation as actual dispatch.
+        except ValueError as error:
+            label = '左侧' if side == 'left' else '右侧'
+            raise ValueError(f'{label}开始跟随被拒绝，未改变控制权，继续主动保持。'
+                             f'请检查手套输入及关节目标后重试。原因：{error}') from error
+    core = DaggerAuthority(current.state, run_id=os.environ['SHARPA_DAGGER_RUN_ID'], emit=emit,
+                           validate_follow=validate_follow)
     core.model_version = json.loads((directory/'dagger_manifest.json').read_text())['model_version']
     mapping = configuration(os.environ['SHARPA_GELLO_REPO'])
     inputs = InputCache(mapping)
@@ -395,9 +410,7 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
                         phase = 'waiting_prediction'
                 elif core.mode in HUMAN_MODES:
                     phase = 'human_follow'
-                    human_period = dispatch_period(core.mode)
-                    elapsed = (human_period if last_human_tick is None
-                               else max(human_period, now-last_human_tick))
+                    elapsed = human_tick_elapsed(now, last_human_tick)
                     for side, state in core.sides.items():
                         if not state['following']:
                             continue
@@ -422,9 +435,6 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
                     # Human targets already use independent joint velocity limits.
                     # Validate the transition without RTC's shared interpolation fraction.
                     command = policy_command(core.last, target)
-                    execute_preflight(target_chunk(command), current,
-                        now_ros_ns=node.get_clock().now().nanoseconds, now_monotonic_ns=time.monotonic_ns(),
-                        groups=tuple(f'{side}_sharpa' for side, state in core.sides.items() if state['following']))
                 else:
                     command = policy_command(core.last, target,
                         limiter=limiter, arm_speed=gateway_speed)
@@ -468,6 +478,9 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
             current_operation = 'idle'
     except BaseException as error:
         reason = str(error) or type(error).__name__
+        # Wake requests before slow audit / hardware shutdown can hide this cause
+        # behind the RPC confirmation timeout. No failed frame is acknowledged.
+        control.fail(reason)
         try:
             emit(dict(schema='sharpa.dagger.event.v1', event='dispatch_failure',
                       run_id=core.run_id, monotonic_ns=time.monotonic_ns(), reason=reason,

@@ -39,9 +39,10 @@ def vector(value, size=58):
 
 
 class DaggerAuthority:
-    def __init__(self, initial, *, run_id, emit, clock=time.monotonic):
+    def __init__(self, initial, *, run_id, emit, clock=time.monotonic, validate_follow=None):
         self.lock = threading.RLock()
         self.run_id, self.emit, self.clock = run_id, emit, clock
+        self.validate_follow = validate_follow
         self.last = vector(initial)
         self.hold = self.last.copy()
         self.mode = 'IDLE'
@@ -158,6 +159,10 @@ class DaggerAuthority:
             if state['previous_feedback'] is None or np.max(np.abs(vector(measured)[part]-state['previous_feedback'])) > .005:
                 raise ValueError('Measured hold changed; wait for stability again')
             source = self.check_input(human, now, side)
+            # Admission must finish before granting authority. A rejected start
+            # leaves both the existing hold target and the other side unchanged.
+            if self.validate_follow is not None:
+                self.validate_follow(side, source, vector(measured))
             state.update(anchor=vector(measured)[arm], input_anchor=vector(source['arm'], 7),
                          input_session=source['session'], following=True, hold_confirmed=False)
             self._human_mode()
