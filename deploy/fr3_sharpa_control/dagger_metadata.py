@@ -11,11 +11,11 @@ SCENES = ('ID', 'OOD', 'replay')
 FAILURE = re.compile(r'F\d{2}_[A-Za-z0-9_]{1,100}')
 
 
-def task_registry(card):
+def task_registry(card, *, require_duration=True):
     if not isinstance(card, dict) or not isinstance(card.get('task_card_ref'), str):
         raise ValueError('任务卡须含 task_card_ref、max_duration_s、failure_codes')
     duration=card.get('max_duration_s')
-    if isinstance(duration,bool) or not isinstance(duration,(int,float)) or not math.isfinite(duration) or duration<=0:
+    if require_duration and (isinstance(duration,bool) or not isinstance(duration,(int,float)) or not math.isfinite(duration) or duration<=0):
         raise ValueError('任务卡 max_duration_s 必须为有限正数')
     codes=card.get('failure_codes')
     if not isinstance(codes,dict) or not codes or any(not isinstance(c,str) or not FAILURE.fullmatch(c) for c in codes):

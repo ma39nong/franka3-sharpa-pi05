@@ -82,7 +82,10 @@ def begin(directory, *, archive_parent=None, recording_format="rosbag"):
             target = root / "pending" / episode
             (directory / ("mcap" if recording_format == "mcap" else "rosbag")).symlink_to(target, target_is_directory=True)
             storage = {"root": str(root), "episode": episode, "layout": "bag-episode-v1"}
+        from .operator_review import capture_context
+        review_context=capture_context(directory) if archive_parent is not None else None
         write_json(directory / FILE, {
+            "review_context": review_context,
             "archive": storage, "recording_format": recording_format,
             "annotation_required": archive_parent is not None,
             "schema": "sharpa.recording-quality.v1", "run_id": uuid.uuid4().hex,
@@ -111,6 +114,7 @@ def save_quality(directory, value):
             episode['quality']=value
             if value.get('annotation'):
                 episode.update(value['annotation'])
+                episode['annotation_status']=value.get('annotation_status','COMPLETE')
                 episode['annotation_revision']=value['revision']
             if value.get('task_card_asset'):
                 episode.setdefault('assets',{})['task_card_ref']=value['task_card_asset']
@@ -261,7 +265,10 @@ def summary(directory):
     archive_directory = (bag.resolve() if storage.get("layout") == "bag-episode-v1"
                          else directory.resolve()) if storage else None
     archive_pending = bool(storage and value["grade"] and archive_directory.parent.name != value["grade"])
+    from .operator_review import choices, outcome
+    review_choices=choices(directory,value) if value.get('archive') else None
     return {**value, **postflight, "directory": str(directory),
+            "review_choices":review_choices,"review_outcome":outcome(value.get('annotation')),
             "intervention_ids": recording.get('intervention_ids'),
             "archive_directory": str(archive_directory) if storage else None,
             "archive_pending": archive_pending, "recording_status": bag_status,
@@ -295,7 +302,30 @@ def list_recordings(output, *, limit=100):
     return result
 
 
-def rate(output, relative, *, run_id, grade, note="", expected_revision, annotation=None, task_card_path=None):
+def store_task_card(directory, value, card):
+    import yaml
+    from .mcap_storage import digest
+    bag=payload(directory,value)
+    content=yaml.safe_dump(card,allow_unicode=True,sort_keys=True)
+    import hashlib
+    checksum=hashlib.sha256(content.encode()).hexdigest()
+    storage=value.get('archive')
+    root=Path(storage['root']) if storage else directory
+    target=root/'_shared/task-cards'/checksum/'configs/task_card.yaml'
+    target.parent.mkdir(parents=True,exist_ok=True)
+    if target.exists() and digest(target)!=checksum:
+        raise ValueError('已归档任务卡内容被改动')
+    if not target.exists():
+        temporary=target.with_name('.task-card-'+uuid.uuid4().hex)
+        try:
+            with temporary.open('x') as stream:stream.write(content)
+            os.replace(temporary,target)
+        finally:
+            temporary.unlink(missing_ok=True)
+    value['task_card_asset']={'path':os.path.relpath(target,bag.resolve()),'sha256':checksum}
+
+
+def rate(output, relative, *, run_id, grade, note="", expected_revision, annotation=None, task_card_path=None, review=None):
     if grade not in GRADES:
         raise ValueError("请选择 A 优等、B 一般、C 报错或 D 无效")
     if not isinstance(note, str) or len(note) > 2000:
@@ -309,15 +339,25 @@ def rate(output, relative, *, run_id, grade, note="", expected_revision, annotat
             raise ValueError("录制或评级版本已变化，请刷新后再保存")
         if not summary(directory)["can_rate"]:
             raise ValueError("录制尚未收尾或没有录制数据，暂不能评级")
+        if annotation is not None and review is not None:
+            raise ValueError('不能同时提交两套评价内容')
+        if review is not None:
+            from .operator_review import prepare
+            identifiers=summary(directory)['intervention_ids']
+            prepared,card,complete=prepare(directory,value,identifiers,review)
+            value['annotation']=prepared
+            value['annotation_status']='COMPLETE' if complete else 'NEEDS_TASK_SETUP'
+            value['operator_review']=review
+            store_task_card(directory,value,card)
         if annotation is not None:
             from .dagger_metadata import validate_annotation
             identifiers=summary(directory)['intervention_ids']
             if identifiers is None:
                 raise ValueError('历史录制缺少接管编号索引，需先从原始事件核对，不允许猜测编号')
             value['annotation']=validate_annotation(annotation,identifiers)
+            value['annotation_status']='COMPLETE'
             import yaml
             from .dagger_metadata import validate_codes
-            from .mcap_storage import digest
             bag=payload(directory,value)
             existing=value.get('task_card_asset')
             card_path=(Path(task_card_path).expanduser().resolve() if task_card_path else
@@ -326,28 +366,12 @@ def rate(output, relative, *, run_id, grade, note="", expected_revision, annotat
                 raise ValueError('请提供任务卡 YAML 路径，用登记表校验失败编码')
             card=yaml.safe_load(card_path.read_text())
             validate_codes(value['annotation'],card)
-            content=yaml.safe_dump(card,allow_unicode=True,sort_keys=True)
-            import hashlib
-            checksum=hashlib.sha256(content.encode()).hexdigest()
-            storage=value.get('archive')
-            root=Path(storage['root']) if storage else directory
-            target=root/'_shared/task-cards'/checksum/'configs/task_card.yaml'
-            target.parent.mkdir(parents=True,exist_ok=True)
-            if target.exists() and digest(target)!=checksum:
-                raise ValueError('已归档任务卡内容被改动')
-            if not target.exists():
-                temporary=target.with_name('.task-card-'+uuid.uuid4().hex)
-                try:
-                    with temporary.open('x') as stream:stream.write(content)
-                    os.replace(temporary,target)
-                finally:
-                    temporary.unlink(missing_ok=True)
-            value['task_card_asset']={'path':os.path.relpath(target,bag.resolve()),'sha256':checksum}
+            store_task_card(directory,value,card)
             value['task_card_source_path']=str(card_path)
         if value.get('annotation_required') and not value.get('annotation'):
             raise ValueError('本轮 DAgger 须填写任务结果与逐次接管原因后再分类')
         if grade=='D' and value.get('annotation') and (value['annotation']['task_result']!='unknown' or value['annotation']['end_reason']!='invalid'):
-            raise ValueError('DAgger 的 D 仅用于无效录制（unknown / invalid），策略失败请按实际录制质量评级')
+            raise ValueError('D 只用于无效录制，请先选择“无效采集”；任务失败仍可按实际录制质量评 A、B 或 C')
         event = {"grade": grade, "label": GRADES[grade], "note": note.strip(),
                  "revision": value["revision"] + 1, "rated_unix_ns": time.time_ns()}
         if value.get('annotation'):

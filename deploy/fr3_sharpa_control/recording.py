@@ -167,6 +167,7 @@ def compact_finalize(directory):
                 episode = json.loads(episode_path.read_text()) if episode_path.exists() else {'schema_version':2}
                 if value.get('annotation'):
                     episode.update(value['annotation'])
+                    episode['annotation_status']=value.get('annotation_status','COMPLETE')
                     episode['annotation_revision']=value['revision']
                 if value.get('task_card_asset'):
                     episode.setdefault('assets',{})['task_card_ref']=value['task_card_asset']
