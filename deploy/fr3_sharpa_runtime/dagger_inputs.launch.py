@@ -23,7 +23,8 @@ def generate_launch_description():
     driver = Node(package='manus_driver', executable='manus_driver', name='dagger_manus_input',
         parameters=[dict(use_fake_hardware=False, backend='native', native_library=native,
                          calibration_directory=calibration, publish_left=True, publish_right=True)])
-    retarget = Node(package='manus_sharpa_teleop', executable='retarget_node', name='dagger_sharpa_retarget',
+    retarget = Node(executable=sys.executable,
+        arguments=['-m', 'deploy.fr3_sharpa_runtime.dagger_hand_retarget'], name='dagger_sharpa_retarget',
         parameters=[dict(enable_left=True, enable_right=True, backend='v4', max_input_age_s=.25,
                          max_output_age_s=.25, left_command_topic='/dagger/input/left_hand',
                          right_command_topic='/dagger/input/right_hand')],
