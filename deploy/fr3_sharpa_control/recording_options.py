@@ -1,5 +1,17 @@
 """Optional sensor channels shared by both recording backends."""
 import os
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def rvl_encoder():
+    """Load the immutable native encoder once; calls use independent buffers."""
+    import ctypes
+    from pathlib import Path
+    library=ctypes.CDLL(str(Path(__file__).resolve().parents[2]/'.deployment/mcap-rvl.so'))
+    encode=library.sharpa_rvl
+    encode.argtypes=[ctypes.c_void_p,ctypes.c_size_t,ctypes.c_void_p];encode.restype=ctypes.c_size_t
+    return library,encode
 
 
 def optional_channels():
@@ -43,13 +55,11 @@ def depth_payload(message):
     rows=np.frombuffer(bytes(message.data),dtype=dt).reshape(message.height,message.step//2)
     pixels=np.ascontiguousarray(rows[:,:message.width], dtype=np.uint16).reshape(-1)
     import ctypes
-    from pathlib import Path
-    library=ctypes.CDLL(str(Path(__file__).resolve().parents[2]/'.deployment/mcap-rvl.so'))
-    encode=library.sharpa_rvl
-    encode.argtypes=[ctypes.c_void_p,ctypes.c_size_t,ctypes.c_void_p];encode.restype=ctypes.c_size_t
+    library,encode=rvl_encoder()
     output=np.empty(pixels.size*2+32,dtype='<u4')
     length=encode(pixels.ctypes.data,pixels.size,output.ctypes.data)
-    return struct.pack('<iffII',0,0.,0.,message.width,message.height)+output.tobytes()[:length]
+    if not 0<length<=output.nbytes:raise RuntimeError('Native RVL encoder returned invalid payload size')
+    return struct.pack('<iffII',0,0.,0.,message.width,message.height)+ctypes.string_at(output.ctypes.data,length)
 
 
 

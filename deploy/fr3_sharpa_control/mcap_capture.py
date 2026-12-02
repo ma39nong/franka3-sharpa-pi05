@@ -17,6 +17,7 @@ from .mcap_storage import McapEpisode, VIDEO_TYPE
 from .mcap_video import VideoEncoder
 from .camera_recording_quality import CameraRecordingQuality, is_camera_image
 from .recorder_receive import receive_batch
+from .recording_backlog import BufferLimits, RecordingBacklog, BacklogFull, reservation_bytes
 
 
 def channel_role(channel):
@@ -38,6 +39,7 @@ def load_profile():
     if not path.is_file():
         raise ValueError(f'MCAP配置缺失：{path}；请参考 deploy/fr3_sharpa_control/mcap-profile.example.yaml')
     profile = yaml.safe_load(path.read_text())
+    profile['recording_buffer']=dict(vars(BufferLimits.parse(profile.get('recording_buffer', {}))))
     for key in ('model_root','calibration_root'):
         source = Path(profile[key]).expanduser()
         if not source.is_absolute(): source = path.parent/source
@@ -147,7 +149,9 @@ class Capture:
                     channel.update(recording='event_driven', presence_policy='conditional')
         self.finished=threading.Event();self.lock=threading.RLock();self.active=False
         self.error=None;self.writer=None;self.receipts={};self.static={};self.encoders={};self.static_tf_edges={};self.video_workers={}
-        self.queue=queue.Queue(maxsize=256);self.worker=None;self.started=None;self.close_lock=threading.Lock();self.last_context=None;self.last_enqueued_context=None;self.compact=os.environ.get('SHARPA_COMPACT_RECORDS')=='1'
+        self.backlog=RecordingBacklog(BufferLimits.parse(profile.get('recording_buffer', {})))
+        self.queue=queue.Queue(maxsize=self.backlog.limits.max_messages);self.worker=None;self.started=None;self.close_lock=threading.Lock();self.last_context=None;self.last_enqueued_context=None;self.compact=os.environ.get('SHARPA_COMPACT_RECORDS')=='1'
+        self.depth_workers=None
         self.camera_info_keys={};self.camera_info_repeats_omitted={}
         self.accepted_counts={ch['topic']:0 for ch in channels};self.queue_high_watermark=0
         self.camera_quality=CameraRecordingQuality(ch['source_topic'] for ch in channels if is_camera_image(ch['source_topic']))
@@ -161,10 +165,33 @@ class Capture:
             camera_quality=self.camera_quality.report(),
             camera_info_repeats_omitted=dict(self.camera_info_repeats_omitted),
             accepted_counts=dict(self.accepted_counts),queue_high_watermark=self.queue_high_watermark,
+            recording_buffer=self.backlog.snapshot(),
             counts={} if self.writer is None else {k:v['message_count'] for k,v in self.writer.stats.items()}))
 
     def fail(self,error):
-        self.error=str(error);self.active=False;self.finished.set();self.persist()
+        with self.lock:
+            if self.error is None:
+                self.error=str(error) or type(error).__name__
+                self.report['failure_buffer']=self.backlog.snapshot()
+            self.report['status']='FAILED'
+            self.active=False;self.finished.set();self.persist()
+
+    def enqueue(self, ch, message, rx):
+        """Reserve before submitting: executor queues share the same hard budget."""
+        ticket=None
+        try:
+            ticket=self.backlog.reserve(ch['topic'], reservation_bytes(ch,message))
+            executor=(self.video_workers[ch['topic']] if ch['type']==VIDEO_TYPE else
+                      self.depth_workers if ch.get('adapter')=='depth_rvl' else None)
+            prepared=executor.submit(self.prepare_message,ch,message,ticket) if executor else None
+            self.queue.put_nowait((ch,message,rx,prepared,ticket))
+            self.accepted_counts[ch['topic']]+=1
+            self.queue_high_watermark=max(self.queue_high_watermark,self.queue.qsize())
+            return True
+        except Exception as error:
+            self.fail(error)
+            if ticket is not None:self.backlog.release(ticket)
+            return False
 
     def accept(self,ch,message,rx):
         with self.lock:
@@ -193,13 +220,7 @@ class Capture:
                 context={key:frame.get(key) for key in ('mode','phase','generation','intervention_id','stage','prompt','model_version')}
                 if context==self.last_enqueued_context:return
                 self.last_enqueued_context=context
-            try:
-                prepared = (self.video_workers[ch['topic']].submit(self.encode_video,ch,message)
-                            if ch['type']==VIDEO_TYPE else None)
-                self.queue.put_nowait((ch,message,rx,prepared))
-                self.accepted_counts[ch['topic']]+=1
-                self.queue_high_watermark=max(self.queue_high_watermark,self.queue.qsize())
-            except queue.Full:self.fail('MCAP encoding queue overflow')
+            self.enqueue(ch,message,rx)
 
     def health(self):
         now=time.monotonic()
@@ -250,6 +271,10 @@ class Capture:
         elif any(ch.get('adapter')=='split_joint_command' for ch in self.channels):
             identity['action_storage_layout']='four-joint-state-command-streams-v1'
         self.writer=McapEpisode(target,root=root,profile=self.profile,identity=identity,start_time_ns=0)
+        if any(ch.get('adapter')=='depth_rvl' for ch in self.channels):
+            from .recording_options import rvl_encoder
+            rvl_encoder()  # Resolve the native function before accepting sensor data.
+            self.depth_workers=ThreadPoolExecutor(max_workers=2,thread_name_prefix='mcap-depth')
         for ch in self.channels:
             self.writer.register(ch['topic'],ch['type'])
             if ch['type']==VIDEO_TYPE:
@@ -258,7 +283,8 @@ class Capture:
 
     def request(self,operation):
         if self.error:raise RuntimeError(self.error)
-        if operation=='status': return dict(status='PASS',active=self.active,sensor_readiness=self.health())
+        if operation=='status': return dict(status='PASS',active=self.active,sensor_readiness=self.health(),
+                                           recording_buffer=self.backlog.snapshot())
         if operation=='start':
             with self.lock:
                 if self.finished.is_set():raise RuntimeError('Cannot reuse stopped MCAP recorder')
@@ -272,8 +298,7 @@ class Capture:
                 for ch in self.channels:
                     if channel_role(ch) == 'snapshot':
                         message,rx=self.static[ch['source_topic']]
-                        self.queue.put_nowait((ch,message,self.started,None))
-                        self.accepted_counts[ch['topic']]+=1
+                        if not self.enqueue(ch,message,self.started):raise RuntimeError(self.error)
                         if ch['type']=='sensor_msgs/msg/CameraInfo':
                             from .recording_slim import camera_info_signature
                             self.camera_info_keys[ch['topic']]=camera_info_signature(message)
@@ -292,82 +317,115 @@ class Capture:
                     frame_id=message.header.frame_id,format='h264',
                     data=self.encoders[channel['topic']].encode(message,stamp))
 
+    def prepare_message(self, channel, message, ticket):
+        """Encode off the writer; per-camera RGB workers retain codec order."""
+        self.backlog.stage(ticket,'encoding_depth' if channel.get('adapter')=='depth_rvl' else 'encoding_rgb')
+        started=time.monotonic()
+        try:
+            if channel.get('adapter')=='depth_rvl':
+                from .recording_options import depth_payload
+                return dict(header=native(message.header),format='16UC1; compressedDepth rvl',data=depth_payload(message))
+            return self.encode_video(channel,message)
+        finally:
+            self.backlog.prepared(ticket,time.monotonic()-started)
+
     def work(self):
+        ticket=None
         try:
             while True:
                 item=self.queue.get()
                 if item is None:break
-                ch,msg,rx,prepared=item;topic=ch['topic'];kind=ch['type']
-                if ch.get('adapter')=='split_gateway_command':
-                    from .mcap_actions import split_gateway_message
-                    parts=split_gateway_message(msg,native(msg.header))
-                    if ch['command_group'] not in parts:continue
-                    stamp=stamp_ns(msg)
-                    value=parts[ch['command_group']]
-                elif ch.get('adapter')=='split_joint_command':
-                    from .mcap_actions import split_message
-                    stamp=stamp_ns(msg)
-                    value=split_message(msg,native(msg.header))[ch['command_group']]
-                elif ch.get('adapter')=='depth_rvl':
-                    from .recording_options import depth_payload
-                    stamp=stamp_ns(msg)
-                    value=dict(header=native(msg.header),format='16UC1; compressedDepth rvl',data=depth_payload(msg))
-                elif ch.get('adapter') in ('dagger_dispatch','dagger_snapshot','dagger_context'):
-                    frame=json.loads(msg.data);stamp=int(frame['source_timestamp_ns']);adapter=ch['adapter']
-                    if adapter=='dagger_dispatch':
-                        fields=['sequence','frame_index','monotonic_ns','gateway_sequence','gateway_valid']
-                        values=[frame['sequence'],frame['frame_index'],frame['monotonic_ns'],frame.get('gateway_sequence') or 0,int(frame.get('gateway_sequence') is not None)]
-                        value=dict(layout=dict(dim=[dict(label=','.join(fields),size=5,stride=5)],data_offset=0),data=values)
-                    elif adapter=='dagger_snapshot':
-                        from .mcap_actions import GROUPS
-                        names=[name for _,group in GROUPS.values() for name in group]
-                        value=dict(header=dict(stamp=dict(sec=stamp//10**9,nanosec=stamp%10**9),frame_id=''),name=names,position=frame['state'],velocity=[],effort=[])
-                    else:
-                        context={key:frame.get(key) for key in ('mode','phase','generation','intervention_id','stage','prompt','model_version')}
-                        value=dict(data=json.dumps(dict(event_id=uuid.uuid4().hex,event_type='control_context',phase='instant',severity='info',stamp_ns=stamp,context=context)))
-                elif ch.get('adapter')=='dagger_ownership':
-                    frame=json.loads(msg.data);stamp=int(frame['source_timestamp_ns'])
-                    value=dict(layout=dict(dim=[],data_offset=0),data=[{'hold':0,'policy':1,'human':2}[owner] for owner in frame['action_owner']])
-                    context={key:frame.get(key) for key in ('mode','phase','generation','intervention_id','stage','prompt','model_version')}
-                    if context!=self.last_context and not self.compact:
-                        event=dict(event_id=uuid.uuid4().hex,event_type='control_context',phase='instant',severity='info',
-                            stamp_ns=stamp,device_id='rig',topic=topic,error_code='',description='DAgger control context changed',context=context)
-                        with (self.writer.directory/'events.jsonl').open('a') as stream:stream.write(json.dumps(event)+'\n')
-                        self.last_context=context
-                elif kind==VIDEO_TYPE:
-                    stamp=stamp_ns(msg)
-                    value=prepared.result()
-                elif ch.get('adapter')=='tactile_sample_info':
-                    if len(msg.data)!=3:raise ValueError('Invalid tactile sample metadata')
-                    stamp=int(msg.data[1]);value=native(msg)
-                elif ch.get('adapter')=='arm_command':
-                    value=dict(header=native(msg.header),name=list(msg.joint_names),position=list(msg.positions),velocity=[],effort=[])
-                    stamp=stamp_ns(msg)
-                elif kind=='std_msgs/msg/String':
-                    value=(recording_event(msg.data,rx) if topic=='/recording/events' else
-                           {'data':json.dumps(native(msg))} if ch.get('adapter')=='diagnostic_event' else
-                           None if self.serialize is not None else native(msg));stamp=rx
-                    if topic=='/recording/events':
-                        event=json.loads(value['data'])
-                        if event['event_type']=='human_start':
-                            from .dagger_metadata import intervention_ids
-                            identifiers=self.report['intervention_ids']
-                            identifiers.extend(intervention_ids([event]))
-                            if len(set(identifiers))!=len(identifiers):
-                                raise ValueError('Duplicate human_start intervention_id')
-                elif kind=='tf2_msgs/msg/TFMessage':
-                    stamp=rx
-                    if topic=='/tf_static' and self.profile.get('static_extrinsics'):
-                        from .calibrated_tf import merge_static
-                        value=merge_static(native(msg),self.profile['static_extrinsics'],stamp)
-                    else:value=None if self.serialize is not None else native(msg)
-                else:value=None;stamp=stamp_ns(msg)
-                if self.serialize is not None and (not ch.get('adapter') or ch.get('adapter')=='tactile_sample_info') and kind!=VIDEO_TYPE and topic!='/recording/events' and not (topic=='/tf_static' and self.profile.get('static_extrinsics')):
-                    self.writer.write_serialized(topic,self.serialize(msg),log_time=rx,publish_time=stamp)
-                else:
-                    if value is None:value=native(msg)
-                    self.writer.write(topic,value,log_time=rx,publish_time=stamp)
+                ch,msg,rx,prepared,ticket=item
+                self.backlog.check_age()
+                if prepared is not None:
+                    remaining=self.backlog.limits.max_age_s-(time.monotonic()-ticket.enqueued)
+                    try:
+                        prepared=prepared.result(timeout=max(0.,remaining))
+                    except TimeoutError:
+                        if item[3].done():raise
+                        raise BacklogFull('MCAP preparation deadline exceeded: '+json.dumps(self.backlog.snapshot()))
+                self.backlog.writing(ticket)
+                started=time.monotonic()
+                written=self.write_message(ch,msg,rx,prepared)
+                self.backlog.release(ticket,write_s=time.monotonic()-started if written is not False else None)
+                ticket=None
+                item=ch=msg=prepared=None  # Do not retain the last payload while waiting for the next item.
         except Exception as error:self.fail(error)
+        finally:
+            if ticket is not None:self.backlog.release(ticket)
+
+    def write_message(self,ch,msg,rx,prepared):
+        # Commit in original receipt order; source/publish timestamps never change.
+        topic=ch['topic'];kind=ch['type']
+        if ch.get('adapter')=='split_gateway_command':
+            from .mcap_actions import split_gateway_message
+            parts=split_gateway_message(msg,native(msg.header))
+            if ch['command_group'] not in parts:return False
+            stamp=stamp_ns(msg)
+            value=parts[ch['command_group']]
+        elif ch.get('adapter')=='split_joint_command':
+            from .mcap_actions import split_message
+            stamp=stamp_ns(msg)
+            value=split_message(msg,native(msg.header))[ch['command_group']]
+        elif ch.get('adapter')=='depth_rvl':
+            stamp=stamp_ns(msg)
+            value=prepared
+        elif ch.get('adapter') in ('dagger_dispatch','dagger_snapshot','dagger_context'):
+            frame=json.loads(msg.data);stamp=int(frame['source_timestamp_ns']);adapter=ch['adapter']
+            if adapter=='dagger_dispatch':
+                fields=['sequence','frame_index','monotonic_ns','gateway_sequence','gateway_valid']
+                values=[frame['sequence'],frame['frame_index'],frame['monotonic_ns'],frame.get('gateway_sequence') or 0,int(frame.get('gateway_sequence') is not None)]
+                value=dict(layout=dict(dim=[dict(label=','.join(fields),size=5,stride=5)],data_offset=0),data=values)
+            elif adapter=='dagger_snapshot':
+                from .mcap_actions import GROUPS
+                names=[name for _,group in GROUPS.values() for name in group]
+                value=dict(header=dict(stamp=dict(sec=stamp//10**9,nanosec=stamp%10**9),frame_id=''),name=names,position=frame['state'],velocity=[],effort=[])
+            else:
+                context={key:frame.get(key) for key in ('mode','phase','generation','intervention_id','stage','prompt','model_version')}
+                value=dict(data=json.dumps(dict(event_id=uuid.uuid4().hex,event_type='control_context',phase='instant',severity='info',stamp_ns=stamp,context=context)))
+        elif ch.get('adapter')=='dagger_ownership':
+            frame=json.loads(msg.data);stamp=int(frame['source_timestamp_ns'])
+            value=dict(layout=dict(dim=[],data_offset=0),data=[{'hold':0,'policy':1,'human':2}[owner] for owner in frame['action_owner']])
+            context={key:frame.get(key) for key in ('mode','phase','generation','intervention_id','stage','prompt','model_version')}
+            if context!=self.last_context and not self.compact:
+                event=dict(event_id=uuid.uuid4().hex,event_type='control_context',phase='instant',severity='info',
+                    stamp_ns=stamp,device_id='rig',topic=topic,error_code='',description='DAgger control context changed',context=context)
+                with (self.writer.directory/'events.jsonl').open('a') as stream:stream.write(json.dumps(event)+'\n')
+                self.last_context=context
+        elif kind==VIDEO_TYPE:
+            stamp=stamp_ns(msg)
+            value=prepared
+        elif ch.get('adapter')=='tactile_sample_info':
+            if len(msg.data)!=3:raise ValueError('Invalid tactile sample metadata')
+            stamp=int(msg.data[1]);value=native(msg)
+        elif ch.get('adapter')=='arm_command':
+            value=dict(header=native(msg.header),name=list(msg.joint_names),position=list(msg.positions),velocity=[],effort=[])
+            stamp=stamp_ns(msg)
+        elif kind=='std_msgs/msg/String':
+            value=(recording_event(msg.data,rx) if topic=='/recording/events' else
+                   {'data':json.dumps(native(msg))} if ch.get('adapter')=='diagnostic_event' else
+                   None if self.serialize is not None else native(msg));stamp=rx
+            if topic=='/recording/events':
+                event=json.loads(value['data'])
+                if event['event_type']=='human_start':
+                    from .dagger_metadata import intervention_ids
+                    identifiers=self.report['intervention_ids']
+                    identifiers.extend(intervention_ids([event]))
+                    if len(set(identifiers))!=len(identifiers):
+                        raise ValueError('Duplicate human_start intervention_id')
+        elif kind=='tf2_msgs/msg/TFMessage':
+            stamp=rx
+            if topic=='/tf_static' and self.profile.get('static_extrinsics'):
+                from .calibrated_tf import merge_static
+                value=merge_static(native(msg),self.profile['static_extrinsics'],stamp)
+            else:value=None if self.serialize is not None else native(msg)
+        else:value=None;stamp=stamp_ns(msg)
+        if self.serialize is not None and (not ch.get('adapter') or ch.get('adapter')=='tactile_sample_info') and kind!=VIDEO_TYPE and topic!='/recording/events' and not (topic=='/tf_static' and self.profile.get('static_extrinsics')):
+            self.writer.write_serialized(topic,self.serialize(msg),log_time=rx,publish_time=stamp)
+        else:
+            if value is None:value=native(msg)
+            self.writer.write(topic,value,log_time=rx,publish_time=stamp)
+        return True
 
     def close(self):
         with self.close_lock:
@@ -376,9 +434,21 @@ class Capture:
     def _close(self):
         with self.lock:self.active=False;self.finished.set()
         if self.worker and self.worker.is_alive():
-            self.queue.put(None,timeout=5);self.worker.join(timeout=30)
-            if self.worker.is_alive():raise RuntimeError('MCAP writer failed to close')
-        for worker in self.video_workers.values():worker.shutdown(wait=True)
+            try:self.queue.put(None,timeout=5)
+            except queue.Full:
+                self.fail('MCAP writer close queue deadline exceeded: '+json.dumps(self.backlog.snapshot()))
+                raise RuntimeError(self.error) from None
+            self.worker.join(timeout=30)
+            if self.worker.is_alive():
+                self.fail('MCAP writer failed to close: '+json.dumps(self.backlog.snapshot()))
+                raise RuntimeError(self.error)
+        for worker in self.video_workers.values():worker.shutdown(wait=True,cancel_futures=bool(self.error))
+        if self.depth_workers:self.depth_workers.shutdown(wait=True,cancel_futures=bool(self.error))
+        # On failure the writer may have stopped with pending work. Release
+        # retained payloads only after encoder workers have stopped using them.
+        while not self.queue.empty():
+            item=self.queue.get_nowait()
+            if item is not None:self.backlog.release(item[4])
         if self.writer and not self.writer.closed and self.started is None:
             for encoder in self.encoders.values():encoder.close()
             self.writer.cancel_prepared()
@@ -398,7 +468,8 @@ class Capture:
                 self.writer.close(self.error)
                 self.report['status']='FAILED' if self.error else 'COMPLETE'
             except Exception as error:
-                self.error=str(error);self.report['status']='FAILED'
+                if not self.error:self.error=str(error)
+                self.report['status']='FAILED'
         elif not self.started:self.report['status']='FAILED' if self.error else 'NOT_STARTED'
         self.report['ended_unix_ns']=time.time_ns();self.persist()
 
@@ -456,6 +527,10 @@ def main(args):
                 lambda: received_callbacks, capture.finished.is_set)
             if (args.socket.parent/'stop-recording').exists():break
             if capture.active:
+                try:capture.backlog.check_age()
+                except BacklogFull as error:
+                    capture.fail(error)
+                    continue
                 health = capture.health()
                 if not health['ready']:capture.fail('MCAP enabled channel disconnected/stale: '+json.dumps(health))
     finally:

@@ -1,6 +1,10 @@
 session_id: REQUIRED-session-id
 model_root: REQUIRED-materialized-model-directory
 calibration_root: REQUIRED-calibration-directory
+recording_buffer:
+  max_messages: 4096
+  max_bytes: 536870912
+  max_age_s: 2.0
 clock_mapping:
   source_clock_id: host_ros_clock
   method: ntp

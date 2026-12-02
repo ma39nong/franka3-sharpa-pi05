@@ -215,7 +215,7 @@ def inspect(episode, task_card):
                     raise ValueError('归档任务卡校验和或内容与验收任务卡不一致')
             gate('registered_failure_codes',registered)
             duration=(info['end_time_ns']-info['start_time_ns'])/1e9
-            if duration > task_card['max_duration_s'] and info.get('end_reason')!='timeout':
+            if task_card.get('max_duration_s') is not None and duration > task_card['max_duration_s'] and info.get('end_reason')!='timeout':
                 warnings.append('轨迹超过 max_duration_s 但未标 timeout')
         if not (info.get('dagger') or {}).get('operator_id'):warnings.append('缺少建议字段 operator_id')
         invalidations=[e for _,e in events if e.get('event_type',e.get('event')) in ('dagger_invalidated','obsolete_prediction_discarded')]

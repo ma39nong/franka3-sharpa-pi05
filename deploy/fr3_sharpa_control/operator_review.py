@@ -35,7 +35,16 @@ def capture_context(directory):
         run=run_report(directory,'run.json')
     except FileNotFoundError:
         run={}
+    if run.get('dagger_task_context') is not None:
+        from .task_setup import validate_context
+        return validate_context(run['dagger_task_context'])
     root=Path(run.get('settings',{}).get('repository') or Path(__file__).resolve().parents[2])
+    return configured_context(root)
+
+
+def configured_context(root):
+    """Legacy engineering file; unknown historical facts remain unknown."""
+    root=Path(root)
     config_path=root/'.deployment/dagger_review.json'
     config=json.loads(config_path.read_text()) if config_path.exists() else {}
     if not isinstance(config,dict) or set(config)-{'round','scenario_tag','operator_id','task_card_path'}:

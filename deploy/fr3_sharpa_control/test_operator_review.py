@@ -46,7 +46,8 @@ def test_no_config_can_save_chinese_choices_without_fabricating_round_or_scene(r
     assert len(saved['dagger']['segments'])==2
     assert quality.previous_unclassified(root) is None
     with pytest.raises(ValueError):validate_annotation(result['annotation'],[1,2])
-    with pytest.raises(ValueError):task_registry(BUILTIN)
+    assert task_registry(BUILTIN) == set(BUILTIN['failure_codes'])
+    with pytest.raises(ValueError):task_registry(BUILTIN, require_duration=True)
 
 
 @pytest.mark.parametrize('change',[

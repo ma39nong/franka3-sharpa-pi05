@@ -99,6 +99,13 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 <div class="depth-options"><label><input id="dagger_head_depth" type="checkbox" checked onchange="saveControlPreferences({dagger_head_depth:this.checked});invalidate()"> 录制头部相机深度</label><label><input id="dagger_wrist_depth" type="checkbox" checked onchange="saveControlPreferences({dagger_wrist_depth:this.checked});invalidate()"> 录制腕部相机深度</label></div>
 <label><input id="dagger_tactile" type="checkbox" onchange="saveControlPreferences({dagger_tactile:this.checked});invalidate()"> 录制双手触觉</label>
 <p class="muted">头部与腕部深度首次默认勾选，可分别选择；腕部包含左右两路。触觉首次默认关闭。启用后必须收到对应传感器数据；触觉包含双手十指的原图、形变图与六维力。</p>
+<fieldset id="daggerTaskSetup"><legend>新采集的批次与任务设置</legend>
+<div class="row"><label for="dagger_round">采集轮次<input id="dagger_round" type="number" min="0" step="1" placeholder="请填写真实采集轮次" onchange="saveDaggerTaskSetup()"></label><label for="dagger_scenario_tag">采集场景<select id="dagger_scenario_tag" onchange="saveDaggerTaskSetup()"><option value="">请选择</option><option value="ID">ID · 常规场景</option><option value="OOD">OOD · 新场景／新条件</option><option value="replay">replay · 复现场景</option></select></label></div>
+<label for="dagger_max_duration_s">任务约定时限（秒，可选）<input id="dagger_max_duration_s" type="number" min="0" step="any" placeholder="可留空；填写时须为正数，不填 0" onchange="saveDaggerTaskSetup()"></label>
+<label for="dagger_success_criteria">任务完成条件（可选）<textarea id="dagger_success_criteria" rows="2" maxlength="2000" placeholder="可留空；如有约定，可说明目标、放置位置及完整性要求" onchange="saveDaggerTaskSetup()"></textarea></label>
+<p class="muted">轮次和场景须填写，之后记住上次设置；轮次不是接管次数。时限和完成条件可留空，样本中记为 null。时限不改变机器人控制时限。每个新回合保存当时的配置，已有样本不变。</p>
+<p id="daggerTaskSetupStatus" class="notice" role="status">启用 DAgger 前请填写批次与任务设置。</p>
+</fieldset>
 </details>
 <p class="muted">双侧接管后主动保持；左臂＋左手、右臂＋右手可分别开始跟随。同一控制服务持续运行；恢复策略会重新观测与推理。</p>
 <div id="daggerStatus" class="notice" role="status">未启用 DAgger</div>
@@ -146,8 +153,8 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 <script>
 let token='', approved=null, approvedPlan=null, approvedModelKey=null, busy=false, executionActive=false, executionStarting=false, pickerTarget='', pickerFile=false, repoModes=['serial','rtc'], modelModes=null, previousMode='serial', repoTimer=null;
 const $=id=>document.getElementById(id);
-const fields=['repository','checkpoint','mode','initialization','speed','steps','rounds','record','output','training_record','train_rtc_max_delay','model_type','rtc_initial_delay_steps','task_mode','initial_stage','recovery_confirmed','crop_locator','prompt','image_input','dagger','dagger_output','dagger_recording_format','dagger_head_depth','dagger_wrist_depth','dagger_tactile'];
-function config(){let c={};for(let f of fields)c[f]=['record','recovery_confirmed','dagger','dagger_head_depth','dagger_wrist_depth','dagger_tactile'].includes(f)?$(f).checked:['steps','rounds','train_rtc_max_delay','rtc_initial_delay_steps'].includes(f)?Number($(f).value):$(f).value;return c}
+const fields=['repository','checkpoint','mode','initialization','speed','steps','rounds','record','output','training_record','train_rtc_max_delay','model_type','rtc_initial_delay_steps','task_mode','initial_stage','recovery_confirmed','crop_locator','prompt','image_input','dagger','dagger_output','dagger_recording_format','dagger_head_depth','dagger_wrist_depth','dagger_tactile','dagger_round','dagger_scenario_tag','dagger_max_duration_s','dagger_success_criteria'];
+function config(){let c={};for(let f of fields)c[f]=['record','recovery_confirmed','dagger','dagger_head_depth','dagger_wrist_depth','dagger_tactile'].includes(f)?$(f).checked:['dagger_round','dagger_max_duration_s'].includes(f)?($(f).value.trim()===''?null:Number($(f).value)):['steps','rounds','train_rtc_max_delay','rtc_initial_delay_steps'].includes(f)?Number($(f).value):$(f).value;return c}
 function daggerChanged(){if($('dagger').checked)$('record').checked=true;invalidate()}
 let daggerState=null,daggerPending=false;
 let followBusy=false;
@@ -381,13 +388,27 @@ function saveControlPreferences(values){
  preferenceSaves.catch(failure);
  return preferenceSaves;
 }
+const taskSetupFields=['dagger_round','dagger_scenario_tag','dagger_max_duration_s','dagger_success_criteria'];
+function renderDaggerTaskSetup(){
+ const c=config(),missing=[];
+ if(!Number.isInteger(c.dagger_round)||c.dagger_round<0)missing.push('采集轮次');
+ if(!['ID','OOD','replay'].includes(c.dagger_scenario_tag))missing.push('采集场景');
+ if(c.dagger_max_duration_s!==null&&(!Number.isFinite(c.dagger_max_duration_s)||c.dagger_max_duration_s<=0))missing.push('时限应为正数或留空');
+ $('daggerTaskSetupStatus').textContent=missing.length?'新采集设置需修正：'+missing.join('、')+'。时限和完成条件可留空。':`新采集配置已齐：第 ${c.dagger_round} 轮 · ${c.dagger_scenario_tag} · ${c.dagger_max_duration_s===null?'未约定时限':'约定 '+c.dagger_max_duration_s+' 秒'}；启动时保存到本轮样本。`;
+ return missing.length===0;
+}
+function saveDaggerTaskSetup(){
+ const c=config(),values=Object.fromEntries(taskSetupFields.map(key=>[key,c[key]]));
+ invalidate();return saveControlPreferences(values);
+}
 function restoreControlPreferences(values){
+ for(const key of taskSetupFields)if(Object.hasOwn(values||{},key))$(key).value=values[key]??'';
  for(const key of ['dagger_head_depth','dagger_wrist_depth','dagger_tactile'])if(typeof values?.[key]==='boolean')$(key).checked=values[key];
  if(typeof values?.dagger_output==='string')$('dagger_output').value=values.dagger_output;
  if(['mcap','rosbag'].includes(values?.dagger_recording_format))$('dagger_recording_format').value=values.dagger_recording_format;
 
 }
-function invalidate(){approved=null;approvedPlan=null;approvedModelKey=null;$('previewSummary').textContent='执行配置明细';$('start').disabled=true;$('error').textContent=''}
+function invalidate(){renderDaggerTaskSetup();approved=null;approvedPlan=null;approvedModelKey=null;$('previewSummary').textContent='执行配置明细';$('start').disabled=true;$('error').textContent=''}
 function modeChanged(){let mode=$('mode').value;$('steps').disabled=false;$('steps').value=15;$('steps').max=['rtc','paper-rtc','train-rtc','train-paper-rtc'].includes(mode)?24:50;$('stepsLabel').textContent=['rtc','paper-rtc','train-rtc','train-paper-rtc'].includes(mode)?'重规划触发源节点':'每轮执行的模型动作数';$('speed').disabled=['rtc','paper-rtc','train-rtc','train-paper-rtc'].includes(mode);if(['rtc','paper-rtc','train-rtc','train-paper-rtc'].includes(mode))$('speed').value='fast';else if(['rtc','paper-rtc','train-rtc','train-paper-rtc'].includes(previousMode))$('speed').value='slow';previousMode=mode;$('modeHint').textContent=['rtc','paper-rtc','train-rtc','train-paper-rtc'].includes(mode)?'原速后台重规划；此处节点数不是串行的固定执行前缀。':'每轮预测50，执行填写的前N个动作，然后重新观测推理。';invalidate()}
 function modeNames(modes){return modes.map(m=>Array.from($('mode').options).find(o=>o.value===m).textContent).join('、')}
 function updateModes(){let modes=repoModes.filter(m=>!modelModes||modelModes.includes(m));for(let o of $('mode').options)o.disabled=!modes.includes(o.value);if(!modes.includes($('mode').value)){$('mode').value=modes[0]||'serial';modeChanged()}if(modelModes)$('identity').textContent=$('identity').textContent.replace(/可用模式：.*/, '可用模式：'+modeNames(modes));return modes}
@@ -421,7 +442,7 @@ async function inspect(){try{
  $('identity').textContent=`${modelContractText(d)}\n${d.finetune_mode} · ${d.semantics||'动作语义待选'} · 30 Hz / 58D / horizon 50\n${d.evidence}${d.train_rtc?' · Train RTC 最大延迟='+d.train_rtc.max_delay+'步':''}\n归一化：${d.normalization}\n${(d.warnings||[]).join('\\n')}\n已识别项已填入；其余设置可手动修改。可用模式：${modeNames(modes)}`;invalidate();
  }catch(e){failure(e)}}
 async function repositoryChanged(){try{let d=await api('repository?path='+encodeURIComponent($('repository').value));repoModes=d.modes;$('repoInfo').textContent='当前分支：'+d.branch+'；仅可选当前代码支持的模式';updateModes();invalidate()}catch(e){failure(e)}}
-async function preview(){try{const c=config();const p=await api('preview',c);$('previewText').textContent=JSON.stringify({分支:p.branch,提交:p.commit.slice(0,8),权重:p.model.checkpoint,模型:p.model.profile,证据:p.model.evidence,归一化:p.model.normalization,论文设置:p.model.paper_algorithm?{归一化:p.model.paper_algorithm.mode,相关噪声系数:p.model.paper_algorithm.beta}:null,方式:p.description,任务模式:c.task_mode,图像输入:p.model.input_views+'路',统一Prompt:c.task_mode==='none'?c.prompt:'按阶段指令',初始阶段:c.initial_stage,人工恢复确认:c.recovery_confirmed,姿态:c.initialization,速度:c.speed,轮数:c.rounds,录制:c.record,归档:p.settings.output},null,2);approved=JSON.stringify(c);approvedPlan=p.approval;approvedModelKey=JSON.stringify([p.settings.repository,p.commit,p.model.identity,p.model.profile,p.port,p.settings.mode]);$('previewSummary').textContent='执行配置已核对 · 点击展开';$('error').textContent='';await refresh()}catch(e){invalidate();failure(e)}}
+async function preview(){try{const c=config();const p=await api('preview',c);$('previewText').textContent=JSON.stringify({分支:p.branch,提交:p.commit.slice(0,8),权重:p.model.checkpoint,模型:p.model.profile,证据:p.model.evidence,归一化:p.model.normalization,论文设置:p.model.paper_algorithm?{归一化:p.model.paper_algorithm.mode,相关噪声系数:p.model.paper_algorithm.beta}:null,方式:p.description,任务模式:c.task_mode,图像输入:p.model.input_views+'路',统一Prompt:c.task_mode==='none'?c.prompt:'按阶段指令',初始阶段:c.initial_stage,人工恢复确认:c.recovery_confirmed,姿态:c.initialization,速度:c.speed,轮数:c.rounds,录制:c.record,归档:p.settings.output,DAgger批次与任务:p.dagger_task_context||null},null,2);approved=JSON.stringify(c);approvedPlan=p.approval;approvedModelKey=JSON.stringify([p.settings.repository,p.commit,p.model.identity,p.model.profile,p.port,p.settings.mode]);$('previewSummary').textContent='执行配置已核对 · 点击展开';$('error').textContent='';await refresh()}catch(e){invalidate();failure(e)}}
 async function startModel(){try{const c=config();showLog('inference');await api('start-model',{settings:c});await refresh()}catch(e){failure(e)}}
 function showLog(name){for(let key of ['hardware','inference','execution'])$('terminal-'+key).classList.toggle('is-active',key===name)}
 async function start(){
@@ -436,6 +457,11 @@ try{
 }
 async function stop(){queuedManualStage=null;try{await api('stop',{});await refresh()}catch(e){failure(e)}}
 async function closeModel(){try{await api('close-model',{});await refresh()}catch(e){failure(e)}}
+function renderModelStop(s){
+ const button=$('closeModel');
+ button.disabled=s.execution_running||(!s.model_owned&&!s.model_loading);
+ button.title=s.execution_running?'请先停止执行并等待硬件清理完成，再停止推理':!s.model_owned&&!s.model_loading?'当前界面未管理此推理进程；请点击启动推理重新核对原 GUI 服务，或在原终端停止':'停止推理服务';
+}
 async function refresh(){try{let s=await api('status');busy=s.running;
 executionActive=s.execution_running;
 homeRunning=!!s.home?.running;
@@ -444,7 +470,7 @@ renderAgent(s.agent);renderTask(s.task);
 $('phase').textContent=({idle:'空闲',validating:'配置检查',hardware_up:'启动硬件',model_loading:'推理预热中',model_stopping:'停止推理中',model_ready:'推理就绪',model_off:'推理已停止',recording_ready:'准备录制',running:'执行中',stopping:'停止执行中',failed:'失败',stopped:'执行已停止',finished:'执行已完成'})[s.phase]||s.phase;
 $('message').textContent=s.message;$('modelState').textContent=s.model_loading?'正在加载／停止':s.model_ready?(s.model_owned?'已就绪':'已就绪（外部终端）'):s.model_running?'未就绪':'未启动';$('executionState').textContent=s.execution_running?'执行／清理中':'未运行';
 if(s.interaction_crop){let r=s.interaction_crop;$('cropStatus').textContent=`局部图：${r.mode} · ${r.source_monotonic_ns==null?'模型预热样本':r.age_s>2?'画面已过期':'最新查询'} · 检测 ${r.detector_ms.toFixed(1)} ms / 恢复 ${(r.recovery_ms??0).toFixed(1)} ms / 裁剪合计 ${r.crop_total_ms.toFixed(1)} ms · 原图 ${r.source_size.join('×')} · ${JSON.stringify(r.counts)}`;$('cropPreview').style.display='block';$('cropPreview').src='/api/crop-preview?t='+r.updated_wall_time}else{$('cropPreview').style.display='none';$('cropStatus').textContent='局部图：等待四路模型启动及新观测'}
-$('stop').disabled=homeRunning?s.home.phase==='stopping':!s.execution_running||s.stop_requested;$('stop').textContent=homeRunning?'取消回Home':'停止执行';$('start').disabled=busy||homeRunning||executionStarting||Boolean(s.classification_pending)||!s.model_ready||JSON.stringify(s.model_key)!==approvedModelKey||approved!==JSON.stringify(config());$('startModel').disabled=busy||!$('checkpoint').value;$('closeModel').disabled=s.execution_running||(!s.model_owned&&!s.model_loading);$('preview').disabled=busy;
+$('stop').disabled=homeRunning?s.home.phase==='stopping':!s.execution_running||s.stop_requested;$('stop').textContent=homeRunning?'取消回Home':'停止执行';$('start').disabled=busy||homeRunning||executionStarting||Boolean(s.classification_pending)||!s.model_ready||JSON.stringify(s.model_key)!==approvedModelKey||approved!==JSON.stringify(config());$('startModel').disabled=busy||!$('checkpoint').value;renderModelStop(s);$('preview').disabled=busy;
 $('directory').textContent=s.directory?'本次日志目录：'+s.directory:'';$('recordStatus').textContent=[s['recording.json']?'录制：'+s['recording.json'].status:'',s['video_export.json']?'视频：'+s['video_export.json'].status:'',s.exports.length?'后台导出：'+s.exports.length+'项':''].filter(Boolean).join(' · ');
 refreshRecordings();
 for(let key of ['hardware','inference','execution']){let pre=$('log-'+key),end=pre.scrollTop+pre.clientHeight>=pre.scrollHeight-8;let text=s.logs[key]||({'hardware':'尚无硬件日志','inference':'尚无推理日志','execution':'尚无执行日志'})[key];if(pre.textContent!==text){pre.textContent=text;if(end)pre.scrollTop=pre.scrollHeight}}
@@ -697,7 +723,7 @@ async function browse(target,file=false){if(busy)return;pickerTarget=target;pick
 async function loadDirectory(){try{let d=await api('browse?path='+encodeURIComponent($('browsePath').value));$('browsePath').value=d.path;let box=$('entries');box.replaceChildren();for(let item of d.entries){let b=document.createElement('button');b.textContent=(item.directory?'📁 ':'📄 ')+item.name;b.onclick=()=>{if(item.directory){$('browsePath').value=item.path;loadDirectory()}else if(pickerFile)choosePath(item.path)};box.append(b)}}catch(e){failure(e)}}
 function upDirectory(){let p=$('browsePath').value;$('browsePath').value=p.slice(0,p.lastIndexOf('/'))||'/';loadDirectory()}
 function choosePath(path){$(pickerTarget).value=path;$('picker').close();invalidate();if(pickerTarget==='dagger_output')saveControlPreferences({dagger_output:path});if(pickerTarget==='repository')repositoryChanged();if(['checkpoint','training_record'].includes(pickerTarget)){modelTypeChanged();$('identity').textContent='权重配置已更改，请重新核对'}}
-(async()=>{let d=await api('info');token=d.token;taskCatalogs=d.task_catalogs||{};agentPresets=d.agent_presets||{};lastAgentProvider=d.agent_defaults?.provider||'mengxiang';for(let [k,id]of Object.entries(agentFields))$(id).value=d.agent_defaults?.[k]||'';updateAgentChoice();for(let [k,v] of Object.entries(d.defaults||{}))if(fields.includes(k)){if(['record','recovery_confirmed','dagger','dagger_head_depth','dagger_wrist_depth','dagger_tactile'].includes(k))$(k).checked=v;else $(k).value=v}let savedSteps=$('steps').value;modeChanged();$('steps').value=savedSteps;for(let f of fields)$(f).addEventListener('input',invalidate);$('model_type').addEventListener('change',()=>modelTypeChanged(true));for(let f of ['checkpoint','training_record','train_rtc_max_delay','model_type','rtc_initial_delay_steps'])$(f).addEventListener('input',()=>{modelTypeChanged();$('identity').textContent='权重配置已更改，请重新核对';});$('repository').addEventListener('input',()=>{clearTimeout(repoTimer);repoTimer=setTimeout(repositoryChanged,350)});$('repository').addEventListener('change',repositoryChanged);$('image_input').addEventListener('change',()=>{inspectedViews=null;updateDeploymentFields();invalidate()});$('task_mode').addEventListener('change',taskModeChanged);taskModeChanged();modelTypeChanged();restoreControlPreferences(d.ui_preferences);await repositoryChanged();showLog('execution');await refresh();setInterval(refresh,1500);setInterval(refreshTask,250)})().catch(failure);
+(async()=>{let d=await api('info');token=d.token;taskCatalogs=d.task_catalogs||{};agentPresets=d.agent_presets||{};lastAgentProvider=d.agent_defaults?.provider||'mengxiang';for(let [k,id]of Object.entries(agentFields))$(id).value=d.agent_defaults?.[k]||'';updateAgentChoice();for(let [k,v] of Object.entries(d.defaults||{}))if(fields.includes(k)){if(['record','recovery_confirmed','dagger','dagger_head_depth','dagger_wrist_depth','dagger_tactile'].includes(k))$(k).checked=v;else $(k).value=v}let savedSteps=$('steps').value;modeChanged();$('steps').value=savedSteps;for(let f of fields)$(f).addEventListener('input',invalidate);$('model_type').addEventListener('change',()=>modelTypeChanged(true));for(let f of ['checkpoint','training_record','train_rtc_max_delay','model_type','rtc_initial_delay_steps'])$(f).addEventListener('input',()=>{modelTypeChanged();$('identity').textContent='权重配置已更改，请重新核对';});$('repository').addEventListener('input',()=>{clearTimeout(repoTimer);repoTimer=setTimeout(repositoryChanged,350)});$('repository').addEventListener('change',repositoryChanged);$('image_input').addEventListener('change',()=>{inspectedViews=null;updateDeploymentFields();invalidate()});$('task_mode').addEventListener('change',taskModeChanged);taskModeChanged();modelTypeChanged();restoreControlPreferences({...d.task_setup_defaults,...d.ui_preferences});renderDaggerTaskSetup();await repositoryChanged();showLog('execution');await refresh();setInterval(refresh,1500);setInterval(refreshTask,250)})().catch(failure);
 </script></html>"""
 
 
@@ -714,6 +740,16 @@ def server_for(root, *, port=8766):
     defaults.pop("crop_device", None)
     defaults.setdefault("dagger_recording_format", "mcap")
     defaults["recovery_confirmed"] = False  # Reauthorization is never restored from a saved checkbox.
+    task_setup_defaults = {}
+    with suppress(OSError, ValueError, KeyError):
+        from .operator_review import configured_context
+        ctx = configured_context(root)
+        task_setup_defaults = dict(dagger_round=ctx['round'], dagger_scenario_tag=ctx['scenario_tag'] or '',
+            dagger_max_duration_s=ctx['task_card'].get('max_duration_s'),
+            dagger_success_criteria=ctx['task_card'].get('success_criteria', ''))
+    # A prior GUI run is more recent than the optional engineering file.
+    task_setup_defaults.update({key: defaults[key] for key in (
+        'dagger_round', 'dagger_scenario_tag', 'dagger_max_duration_s', 'dagger_success_criteria') if key in defaults})
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_): pass
 
@@ -745,7 +781,7 @@ def server_for(root, *, port=8766):
                 elif parsed.path == "/assets/liqing-logo.png":
                     self.send(200, (Path(__file__).parent / "assets/liqing-logo.png").read_bytes(), "image/png")
                 elif parsed.path == "/api/info":
-                    self.send(200, {"defaults": defaults, "ui_preferences": dict(controller.ui_preferences), "token": token, "task_catalogs": {p: catalog(p) for p in ("tomato-b", "tomato-in-hand119")}, "agent_defaults": {**controller.agent.settings, "profile": "workstation"}, "agent_presets": {name: asdict(AgentSettings.parse({"provider": name, "profile": "workstation"}, root)) for name in AGENT_PROVIDERS}})
+                    self.send(200, {"defaults": defaults, "ui_preferences": dict(controller.ui_preferences), "task_setup_defaults": task_setup_defaults, "token": token, "task_catalogs": {p: catalog(p) for p in ("tomato-b", "tomato-in-hand119")}, "agent_defaults": {**controller.agent.settings, "profile": "workstation"}, "agent_presets": {name: asdict(AgentSettings.parse({"provider": name, "profile": "workstation"}, root)) for name in AGENT_PROVIDERS}})
                 elif parsed.path == "/api/task-status":
                     self.send(200, controller.task_status())
                 elif parsed.path == "/api/crop-preview":

@@ -14,6 +14,7 @@ import time
 import yaml
 
 from .camera_lease import CameraLease
+from .camera_presence import require_usb_cameras
 from .hardware_session import HardwareSession
 
 ROLES = {"cam0": "cam_high", "cam1": "cam_right_wrist", "cam2": "cam_left_wrist"}
@@ -205,6 +206,9 @@ class CameraStartup:
         self.command(
             ["bash", str(Path(__file__).with_name("camera_probe.sh")), str(self.config), "--check"], timeout=15
         )
+        # Missing physical USB devices must be reported before taking over known
+        # camera services or enabling the controls for parallel Home.
+        usb_inventory = require_usb_cameras(self.expected)
         known = self.inspect()  # Fully validate all candidates BEFORE stopping any.
         if known and not exclusive:
             raise RuntimeError(
@@ -243,6 +247,7 @@ class CameraStartup:
                 "stopped": self.stopped,
                 "camera_container": self.started["Id"],
                 "readiness": readiness,
+                "usb_inventory": usb_inventory,
             }
         except BaseException as error:
             error.add_note("本次已停止的已知相机服务：" + json.dumps(self.stopped, ensure_ascii=False))

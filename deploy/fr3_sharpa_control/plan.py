@@ -195,6 +195,10 @@ class DeploymentSettings:
     dagger_head_depth: bool = True
     dagger_wrist_depth: bool = True
     dagger_tactile: bool = False
+    dagger_round: int | None = None
+    dagger_scenario_tag: str = ""
+    dagger_max_duration_s: float | None = None
+    dagger_success_criteria: str | None = ""
 
     def plan(self, *, cache=None, machine_root=None):
         if any(type(value) is not bool for value in (self.dagger_head_depth, self.dagger_wrist_depth, self.dagger_tactile)):
@@ -204,6 +208,10 @@ class DeploymentSettings:
         if self.dagger_recording_format not in ("mcap", "rosbag"):
             raise ValueError("样本保存方式仅支持mcap或rosbag")
         repo = Path(self.repository).expanduser().resolve()
+        task_context = None
+        if self.dagger:
+            from .task_setup import resolve_context
+            task_context = resolve_context(asdict(self), repo)
         if self.dagger and not all((repo / 'deploy/fr3_sharpa_runtime' / name).is_file()
                                    for name in ('dagger_execution.py','dagger_owner.py')):
             raise ValueError('所选部署仓库缺少DAgger执行器，请选择franka-sharpa-dagger分支')
@@ -318,7 +326,9 @@ class DeploymentSettings:
                 "service": ["bash", service, *common, *service_args],
                 "check": ["bash", runtime, *options, "--check"],
                 "execute": ["bash", runtime, *options, "--execute", "--enable-hardware", "--sharpa-backend", "sdk_direct"]}
-        result["approval"] = hashlib.sha256(json.dumps({"settings": result["settings"], "identity": model["identity"],
+        if task_context is not None:
+            result['dagger_task_context'] = task_context
+        result["approval"] = hashlib.sha256(json.dumps({"settings": result["settings"], "dagger_task_context": task_context, "identity": model["identity"],
             "profile": model["profile"], "commit": commit, "branch": branch, "home_sha256": result["home_sha256"]}, sort_keys=True).encode()).hexdigest()
         return result
 

@@ -14,6 +14,7 @@ from .camera_brightness import HeadBrightness
 from .camera_clock import CAMERA_STARTUP_TIMEOUT_SEC
 from .camera_clock import STARTUP_SETTLE_SEC
 from .camera_clock import SourceClockSettling
+from .camera_presence import require_usb_cameras
 from .camera_startup import camera_contract
 from .ros_observation import TOPICS
 from .ros_observation import ObservationProvider
@@ -25,12 +26,14 @@ from .ros_observation import stamp_ns
 def check_serials(expected, observed):
     for name, entry in expected.items():
         if observed.get(name) != entry["serial_number"]:
-            raise ValueError(f"{name} 实际序列号{observed.get(name)!r}与配置{entry['serial_number']!r}不符；禁止Home")
+            raise ValueError(f"{name} 实际序列号{observed.get(name)!r}与配置{entry['serial_number']!r}不符；禁止任务执行")
 
 
 def probe(path, timeout=CAMERA_STARTUP_TIMEOUT_SEC, *, watch=False, alignment_recovery_sec=DEFAULT_RECOVERY_SEC):
     recovery = AlignmentRecovery(alignment_recovery_sec)
     rosbag_camera_policy = watch and os.environ.get('SHARPA_RECORD_FORMAT') == 'mcap'
+    expected = camera_contract(path)
+    require_usb_cameras(expected)
     from orbbec_camera_msgs.srv import GetDeviceInfo
     import rclpy
     from rclpy.qos import DurabilityPolicy
@@ -39,7 +42,6 @@ def probe(path, timeout=CAMERA_STARTUP_TIMEOUT_SEC, *, watch=False, alignment_re
     from rclpy.qos import ReliabilityPolicy
     from sensor_msgs.msg import Image
 
-    expected = camera_contract(path)
     rclpy.init()
     node = rclpy.create_node("sharpa_deployment_camera_gate")
     clock_settling = SourceClockSettling(expected, time.monotonic_ns())
@@ -220,7 +222,7 @@ def probe(path, timeout=CAMERA_STARTUP_TIMEOUT_SEC, *, watch=False, alignment_re
                 print(json.dumps(report, ensure_ascii=False), flush=True)
                 ready = True
                 last_report = time.monotonic()
-        raise TimeoutError("相机启动验证超时：" + detail + "；未允许连接执行端或Home；"
+        raise TimeoutError("相机启动验证超时：" + detail + "；相机检查未通过，任务执行未获授权；"
                            + json.dumps(clock_settling.diagnostic(time.monotonic_ns()), ensure_ascii=False))
     finally:
         for subscription in subscriptions:

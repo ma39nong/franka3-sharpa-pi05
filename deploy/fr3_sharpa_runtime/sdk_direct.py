@@ -128,9 +128,11 @@ def validate_hand_command(values, side, *, limits=None):
     outside = np.flatnonzero((hand < limits[:, 0]) | (hand > limits[:, 1]))
     if outside.size:
         joint = int(outside[0])
+        excess = max(limits[joint, 0]-hand[joint], hand[joint]-limits[joint, 1])
         raise ValueError(
             f"{side} Sharpa {SHARPA_JOINT_NAMES[joint]} command={hand[joint]:.10f} rad "
-            f"outside [{limits[joint, 0]:.10f}, {limits[joint, 1]:.10f}] rad; no hand command sent")
+            f"outside [{limits[joint, 0]:.10f}, {limits[joint, 1]:.10f}] rad; "
+            f"excess={excess:.12g} rad; no hand command sent")
     return tuple(float(x) for x in hand)
 
 
@@ -212,8 +214,15 @@ def validate_direct_hand_actions(actions: np.ndarray, *, check_slew: bool = True
     limits = hand_joint_limits()
     for side, part in (("left", LEFT_SHARPA_SLICE), ("right", RIGHT_SHARPA_SLICE)):
         hand = chunk[:, part]
-        if np.any(hand < limits[:, 0]) or np.any(hand > limits[:, 1]):
-            raise ValueError(f"{side} Sharpa SDK command exceeds Wave joint limits")
+        outside = (hand < limits[:, 0]) | (hand > limits[:, 1])
+        if np.any(outside):
+            frame, joint = np.argwhere(outside)[0]
+            value = float(hand[frame, joint])
+            lower, upper = limits[joint]
+            excess = max(float(lower)-value, value-float(upper))
+            raise ValueError(f"{side} Sharpa SDK command exceeds Wave joint limits: "
+                             f"{SHARPA_JOINT_NAMES[joint]} action[{frame}]={value:.12f} rad, "
+                             f"allowed [{lower:.12f}, {upper:.12f}] rad, excess={excess:.12g} rad")
         if check_slew and len(hand) > 1:
             delta = np.abs(np.diff(hand, axis=0))
             frame, joint = np.unravel_index(np.argmax(delta), delta.shape)

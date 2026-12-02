@@ -17,7 +17,7 @@ from .policy_execution import install_policy_rtc, policy_command, prepare_policy
 from .protocol import DT_NS, LEFT_SHARPA_SLICE, RIGHT_SHARPA_SLICE
 from .ros_transport import RTCCommandLimiter, validate_action_ranges
 from .stage_handoff import StageTimeline as RTCTimeline, HandoffTrajectoryRejected
-from .sdk_direct import chunk_command_frames
+from .sdk_direct import chunk_command_frames, hand_joint_limits, _hand_bounds_float32, validate_hand_command
 
 
 HUMAN_HAND_SPEED_RAD_S = 0.8
@@ -64,9 +64,30 @@ def smooth_follow_target(target, previous, measured, dt, *, size, speed_rad_s, g
     return previous + np.clip(target-previous, -step, step)
 
 
-def smooth_hand_target(target, previous, measured, dt, *, side):
-    return smooth_follow_target(target, previous, measured, dt,
+def smooth_hand_target(target, previous, measured, dt, *, side, limits=None):
+    """Use inward float32 bounds without repairing genuinely invalid inputs.
+
+    The retargeter projects in float64, then InputCache stores float32. A native
+    boundary can round outward during that conversion. Only that representable
+    endpoint is accepted here; larger excursions retain the native rejection.
+    """
+    limits = hand_joint_limits() if limits is None else limits
+    target = vector(target, 22)
+    previous = vector(previous, 22)
+    storage_limits = limits.astype(np.float32).astype(np.float64)
+    if (np.any(target < np.minimum(limits[:, 0], storage_limits[:, 0]))
+            or np.any(target > np.maximum(limits[:, 1], storage_limits[:, 1]))):
+        validate_hand_command(target, side, limits=limits)
+    validate_hand_command(previous, side, limits=limits)
+    lower, upper = _hand_bounds_float32(limits)
+    target = np.clip(target, lower, upper)
+    command = smooth_follow_target(target, previous, measured, dt,
         size=22, speed_rad_s=HUMAN_HAND_SPEED_RAD_S, group=f'{side}_sharpa')
+    # The final arithmetic must not reintroduce an outward-rounded endpoint.
+    # Previous and target are legal, so this only removes numeric roundoff.
+    command = np.clip(command, lower, upper)
+    validate_hand_command(command, side, limits=limits)
+    return command
 
 
 def smooth_left_hand_target(target, previous, measured, dt):
@@ -107,12 +128,14 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
         return value
     current = fresh()
     validate_action_ranges(target_chunk(current.state), check_slew=False)
+    hand_limits = hand_joint_limits()  # Reuse the session schema, never read it at 100 Hz.
     def validate_follow(side, source, measured):
         hand = SIDE_SLICES[side][1]
         elapsed = human_tick_elapsed(time.monotonic(), last_human_tick)
         try:
             candidate = core.last.copy()
-            candidate[hand] = smooth_hand_target(source['hand'], core.last[hand], measured[hand], elapsed, side=side)
+            candidate[hand] = smooth_hand_target(source['hand'], core.last[hand], measured[hand], elapsed,
+                                                 side=side, limits=hand_limits)
             policy_command(core.last, candidate)  # Same range/slew validation as actual dispatch.
         except ValueError as error:
             label = '左侧' if side == 'left' else '右侧'
@@ -423,7 +446,7 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
                         target[arm] = smooth_arm_target(target[arm], core.last[arm], elapsed,
                             min(selected['arm_speed'], gateway_speed))
                         target[hand] = smooth_hand_target(target[hand], core.last[hand],
-                            current.state[hand], elapsed, side=side)
+                            current.state[hand], elapsed, side=side, limits=hand_limits)
                 if core.mode in HUMAN_MODES:
                     last_human_tick = now
                 else:

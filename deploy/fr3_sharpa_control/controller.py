@@ -14,6 +14,7 @@ import uuid
 
 from .plan import DeploymentSettings, allocate_run, plan_environment
 from .recording import mark_stop, rpc, write_json, compact_run, compact_finalize, COMPACT_HEADER, run_report
+from .model_process import RecoveredModel, recover_ui_model
 from deploy.fr3_sharpa_runtime.camera_lease import CameraLease, LEASE_ENV
 
 
@@ -22,7 +23,8 @@ class Cancelled(Exception):
 
 
 def validate_ui_preferences(values):
-    if not isinstance(values, dict) or set(values) - {'stage_switch_mode', 'dagger_output', 'dagger_recording_format', 'dagger_head_depth', 'dagger_wrist_depth', 'dagger_tactile'}:
+    from .task_setup import FIELDS, validate_values
+    if not isinstance(values, dict) or set(values) - {'stage_switch_mode', 'dagger_output', 'dagger_recording_format', 'dagger_head_depth', 'dagger_wrist_depth', 'dagger_tactile', *FIELDS}:
         raise ValueError('不支持的界面默认选项')
     if 'stage_switch_mode' in values and values['stage_switch_mode'] not in ('manual', 'auto'):
         raise ValueError('阶段切换方式必须为manual或auto')
@@ -33,13 +35,17 @@ def validate_ui_preferences(values):
     for field in ("dagger_head_depth", "dagger_wrist_depth", "dagger_tactile"):
         if field in values and type(values[field]) is not bool:
             raise ValueError("深度/触觉录制开关必须为布尔值")
+    validate_values(values)
     return dict(values)
 
 
 def interrupt(process):
     if process is not None and process.poll() is None:
         with suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGINT)
+            if isinstance(process, RecoveredModel):
+                process.send_signal(signal.SIGINT)
+            else:
+                os.killpg(process.pid, signal.SIGINT)
 
 
 def command_failure_detail(path):
@@ -592,6 +598,10 @@ class DeploymentController:
                 raise RuntimeError("服务端口已有不匹配的模型/模式；不会关闭不属于本UI的服务")
             if self.model is not None and self.model.poll() is not None:
                 self.model = None
+            if self.model is None:
+                self.model = recover_ui_model(self.plan, self.root)
+                if self.model is not None:
+                    self.model_directory = self.model.directory
             self.model_key = key
             return
         if self.model is None or self.model.poll() is not None:
@@ -645,7 +655,10 @@ class DeploymentController:
             try:
                 self.model.wait(timeout=20)
             except subprocess.TimeoutExpired:
-                os.killpg(self.model.pid, signal.SIGKILL)  # Model-only process group, never SDK cleanup.
+                if isinstance(self.model, RecoveredModel):
+                    self.model.send_signal(signal.SIGKILL)
+                else:
+                    os.killpg(self.model.pid, signal.SIGKILL)  # Model-only process group, never SDK cleanup.
                 self.model.wait()
         self.model = None
         self.model_key = None

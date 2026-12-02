@@ -131,6 +131,7 @@ def running_owner(tmp_path, monkeypatch, request):
             self.upper = np.full(58, 3.)
         def step_toward(self, previous, target): return target.copy()
     monkeypatch.setattr(owner, 'RTCCommandLimiter', Limiter)
+    monkeypatch.setattr(owner, 'hand_joint_limits', lambda: np.tile([-3., 3.], (22, 1)))
     monkeypatch.setattr(owner, 'validate_action_ranges', lambda *args, **kwargs: None)
     monkeypatch.setattr(policy_execution, 'validate_action_ranges', lambda *args, **kwargs: None)
     stop = threading.Event()
@@ -288,15 +289,19 @@ def test_bilateral_follow_and_stopping_one_side_preserve_the_other(running_owner
 
 @pytest.mark.parametrize('side', ['left', 'right'])
 def test_hand_follow_keeps_independent_slew_without_measured_lead_clamp(side):
-    measured = np.zeros(22, dtype=np.float32)
-    previous = np.full(22, -.289715, dtype=np.float32)
-    target = np.full(22, .5, dtype=np.float32)
+    state, _ = valid_robot_target()
+    measured = state[7:29].copy()
+    previous = measured.copy()
+    ring = SHARPA_JOINT_NAMES.index('ring_MCP_AA')
+    measured[ring], previous[ring] = -.074830, -.289715
+    target = previous.copy()
+    target[ring] = .2
     for _ in range(120):
         command = owner.smooth_hand_target(target, previous, measured, .01, side=side)
         assert np.max(np.abs(command-previous)) <= .008001
         previous = command
     np.testing.assert_allclose(previous, target, atol=1e-6)
-    # Feedback stays at zero even when a contact force resists motion.
+    # Loaded feedback stays unchanged even when a contact force resists motion.
     assert np.max(np.abs(previous-measured)) > .15
 
 
@@ -321,6 +326,73 @@ def valid_robot_target():
     arms = (np.asarray(safety.LOWER_LIMITS)+np.asarray(safety.UPPER_LIMITS))/2
     hands = limits.mean(axis=1)
     return np.concatenate((arms[:7], hands, arms[7:], hands)).astype(np.float32), limits
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+@pytest.mark.parametrize('edge', [0, 1])
+def test_human_follow_native_boundaries_survive_float32_and_final_dispatch(side, edge):
+    from deploy.fr3_sharpa_runtime.dagger_hand_retarget import project_target
+    from deploy.fr3_sharpa_runtime.sdk_direct import _hand_bounds_float32
+    previous, limits = valid_robot_target()
+    part = owner.SIDE_SLICES[side][1]
+    lower, upper = _hand_bounds_float32(limits)
+    boundary = (lower, upper)[edge]
+    previous[part] = boundary + (.004 if edge == 0 else -.004)
+    measured = limits.mean(axis=1).astype(np.float32)
+    original = limits[:, edge].copy()
+    projected, _ = project_target(SHARPA_JOINT_NAMES, original, limits)
+    source = np.asarray(projected, dtype=np.float32)  # Actual InputCache representation.
+    # At least one native boundary rounds outside the driver's float64 limits.
+    assert np.any((source < limits[:, 0]) | (source > limits[:, 1]))
+    candidate = previous.copy()
+    candidate[part] = owner.smooth_hand_target(source, previous[part], measured, .01, side=side)
+    command = policy_execution.policy_command(previous, candidate)
+    np.testing.assert_array_equal(command[part], boundary)
+    assert np.max(np.abs(command[part]-previous[part])) <= .008001
+    assert np.all(command[part] >= limits[:, 0]) and np.all(command[part] <= limits[:, 1])
+    np.testing.assert_array_equal(original, limits[:, edge])
+    np.testing.assert_array_equal(source, np.asarray(projected, dtype=np.float32))
+    np.testing.assert_array_equal(measured, limits.mean(axis=1).astype(np.float32))
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+@pytest.mark.parametrize('field', ['target', 'previous'])
+def test_human_follow_boundary_repair_does_not_hide_real_invalid_angles(side, field):
+    state, limits = valid_robot_target()
+    values = dict(target=state[7:29].copy(), previous=state[7:29].copy(), measured=state[7:29].copy())
+    values[field][5] = limits[5, 0]-.001
+    with pytest.raises(ValueError, match=side + ' Sharpa index_MCP_FE'):
+        owner.smooth_hand_target(**values, dt=.01, side=side)
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+def test_interior_hand_follow_preserves_existing_per_joint_slew(side):
+    from deploy.fr3_sharpa_runtime.sdk_direct import _hand_bounds_float32
+    state, limits = valid_robot_target()
+    lower, upper = _hand_bounds_float32(limits)
+    previous = state[7:29].copy()
+    measured = previous.copy()
+    random = np.random.default_rng(195)
+    for _ in range(100):
+        target = random.uniform(lower, upper).astype(np.float32)
+        expected = previous + np.clip(target-previous, -.008, .008)
+        command = owner.smooth_hand_target(target, previous, measured, .01, side=side, limits=limits)
+        np.testing.assert_array_equal(command, expected)
+        previous = command
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+def test_range_failure_reports_joint_value_bounds_and_excess(side):
+    previous, limits = valid_robot_target()
+    candidate = previous.copy()
+    part = owner.SIDE_SLICES[side][1]
+    candidate[part.start+5] = limits[5, 0]-.001
+    with pytest.raises(ValueError) as caught:
+        policy_execution.policy_command(previous, candidate)
+    message = str(caught.value)
+    assert side + ' Sharpa SDK command exceeds Wave joint limits' in message
+    assert 'index_MCP_FE action[1]=' in message
+    assert 'allowed [' in message and 'excess=' in message
 
 
 def test_real_range_validator_accepts_loaded_grip_but_prepare_gate_is_unchanged():
