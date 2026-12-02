@@ -230,13 +230,32 @@ class DeploymentController:
             task_last = {**task_last, "communication_error": "执行端任务通信未连接", "safe_to_resume": False}
         return task_last
 
+    def dagger_connection_error(self, error):
+        """Show the recording failure which closed this run's control socket."""
+        directory = self.execution_directory or self.directory
+        if directory is not None:
+            report = None
+            with suppress(OSError, ValueError):
+                report = json.loads((directory/'recording.json').read_text())
+            if not isinstance(report, dict):
+                for payload in ('mcap', 'rosbag'):
+                    with suppress(OSError, ValueError, AttributeError):
+                        episode = json.loads((directory/payload/'episode.json').read_text())
+                        report = episode.get('run_summary', {}).get('recording.json')
+                        if isinstance(report, dict):
+                            break
+            if isinstance(report, dict) and (report.get('error') or report.get('status') == 'FAILED'):
+                reason = report.get('error') or '录制状态为 FAILED'
+                return '录制器已失败，执行停止和清理会关闭 DAgger 控制连接。原因：' + str(reason)
+        return str(error)
+
     def dagger_status(self):
         if self.dagger_endpoint and self.dagger_endpoint.exists():
             try:
                 from deploy.fr3_sharpa_runtime.dagger_io import rpc as dagger_rpc
                 self.dagger_last = dagger_rpc(self.dagger_endpoint, self.dagger_run_id, renew_contact=False)
             except (OSError, RuntimeError, ValueError) as error:
-                return {**(self.dagger_last or {}), 'communication_error': str(error)}
+                return {**(self.dagger_last or {}), 'communication_error': self.dagger_connection_error(error)}
         return self.dagger_last
 
     def dagger_command(self, values):
@@ -247,9 +266,12 @@ class DeploymentController:
         # Revokes pending Agent intent without stopping its observation process.
         self.agent.set_mode('manual')
         from deploy.fr3_sharpa_runtime.dagger_io import rpc as dagger_rpc
-        result = dagger_rpc(self.dagger_endpoint, self.dagger_run_id,
-            command=values['command'], request_id=values['request_id'],
-            expected_generation=values['expected_generation'])
+        try:
+            result = dagger_rpc(self.dagger_endpoint, self.dagger_run_id,
+                command=values['command'], request_id=values['request_id'],
+                expected_generation=values['expected_generation'])
+        except (OSError, EOFError, json.JSONDecodeError) as error:
+            raise RuntimeError(self.dagger_connection_error(error)) from error
         self.dagger_last = result
         return result
 

@@ -15,6 +15,8 @@ from .recording import write_json
 from deploy.fr3_sharpa_runtime.joint_timing import JOINT_FEEDBACK_TOPICS, JOINT_MAX_AGE_S
 from .mcap_storage import McapEpisode, VIDEO_TYPE
 from .mcap_video import VideoEncoder
+from .camera_recording_quality import CameraRecordingQuality, is_camera_image
+from .recorder_receive import receive_batch
 
 
 def channel_role(channel):
@@ -148,6 +150,7 @@ class Capture:
         self.queue=queue.Queue(maxsize=256);self.worker=None;self.started=None;self.close_lock=threading.Lock();self.last_context=None;self.last_enqueued_context=None;self.compact=os.environ.get('SHARPA_COMPACT_RECORDS')=='1'
         self.camera_info_keys={};self.camera_info_repeats_omitted={}
         self.accepted_counts={ch['topic']:0 for ch in channels};self.queue_high_watermark=0
+        self.camera_quality=CameraRecordingQuality(ch['source_topic'] for ch in channels if is_camera_image(ch['source_topic']))
         self.report={'status':'PREPARED','recording_format':'mcap','started_unix_ns':None,'intervention_ids':[]}
         self.persist()
 
@@ -155,6 +158,7 @@ class Capture:
         if self.writer is not None:
             self.report['payload_directory']=str(self.writer.target if self.writer.target.exists() else self.writer.directory)
         write_json(self.directory/'recording.json',dict(self.report,error=self.error,
+            camera_quality=self.camera_quality.report(),
             camera_info_repeats_omitted=dict(self.camera_info_repeats_omitted),
             accepted_counts=dict(self.accepted_counts),queue_high_watermark=self.queue_high_watermark,
             counts={} if self.writer is None else {k:v['message_count'] for k,v in self.writer.stats.items()}))
@@ -164,8 +168,11 @@ class Capture:
 
     def accept(self,ch,message,rx):
         with self.lock:
+            received=time.monotonic()
             previous=self.receipts.get(ch['source_topic'])
-            self.receipts[ch['source_topic']]=(time.monotonic(),1+(previous[1] if previous else 0))
+            self.receipts[ch['source_topic']]=(received,1+(previous[1] if previous else 0))
+            if is_camera_image(ch['source_topic']) and (self.started is None or self.active):
+                self.camera_quality.observe(ch['source_topic'],message,stamp_ns(message),received)
             if channel_role(ch) == 'snapshot':
                 if ch['type']=='tf2_msgs/msg/TFMessage':
                     for transform in message.transforms:
@@ -203,14 +210,18 @@ class Capture:
                 if role == 'snapshot':
                     if source not in self.static: missing.append(source)
                 elif role == 'sensor':
+                    if is_camera_image(source):
+                        continue  # Original rosbag grid/watermark policy handles cameras below.
                     receipt = self.receipts.get(source)
                     if receipt is None: missing.append(source)
                     else:
                         limit = JOINT_MAX_AGE_S if source in JOINT_FEEDBACK_TOPICS else .2
                         if not 0 <= now-receipt[0] <= limit: stale.append(source)
                         if receipt[1] < 2: insufficient.append(source)
-        return dict(ready=not (missing or stale or insufficient), missing=missing,
-                    stale=stale, insufficient_progress=insufficient)
+            camera_failure=self.camera_quality.check(now) if self.started is not None else None
+            camera_readiness=self.camera_quality.readiness(now) if self.started is None else dict(ready=True)
+        return dict(ready=not (missing or stale or insufficient or camera_failure) and camera_readiness['ready'], missing=missing,
+                    stale=stale, insufficient_progress=insufficient, camera_readiness=camera_readiness, camera_quality_failure=camera_failure)
 
     def readiness(self):
         return self.health()['ready']
@@ -266,6 +277,7 @@ class Capture:
                         if ch['type']=='sensor_msgs/msg/CameraInfo':
                             from .recording_slim import camera_info_signature
                             self.camera_info_keys[ch['topic']]=camera_info_signature(message)
+                self.camera_quality.start()
                 self.active=True
                 self.report.update(status='RECORDING',started_unix_ns=self.started)
                 self.worker=threading.Thread(target=self.work,daemon=True);self.worker.start();self.persist()
@@ -380,6 +392,9 @@ class Capture:
                 mismatch={topic:(count,self.writer.stats[topic]['message_count'])
                           for topic,count in self.accepted_counts.items() if count!=self.writer.stats[topic]['message_count']}
                 if not self.error and mismatch:self.error='MCAP accepted/written message count mismatch: '+str(mismatch)
+                camera_failure=self.camera_quality.check(time.monotonic(),final=True)
+                if not self.error and camera_failure:
+                    self.error='MCAP camera quality failed: '+json.dumps(camera_failure)
                 self.writer.close(self.error)
                 self.report['status']='FAILED' if self.error else 'COMPLETE'
             except Exception as error:
@@ -414,9 +429,12 @@ def main(args):
     from collections import defaultdict
     inputs=defaultdict(list)
     for ch in channels:inputs[ch['source_topic']].append(ch)
+    received_callbacks=0
     def receive(group,message):
+        nonlocal received_callbacks
         receipt=node.get_clock().now().nanoseconds
         for channel in group:capture.accept(channel,message,receipt)
+        received_callbacks+=1
     for group in inputs.values():
         ch=group[0]
         qos=QoSProfile(depth=30,reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -433,7 +451,9 @@ def main(args):
     for sig in (signal.SIGINT,signal.SIGTERM):signal.signal(sig,lambda *_:capture.finished.set())
     try:
         while rclpy.ok() and not capture.finished.is_set():
-            rclpy.spin_once(node,timeout_sec=.05)
+            capture.report['receive_batch']=receive_batch(
+                lambda timeout: rclpy.spin_once(node,timeout_sec=timeout),
+                lambda: received_callbacks, capture.finished.is_set)
             if (args.socket.parent/'stop-recording').exists():break
             if capture.active:
                 health = capture.health()

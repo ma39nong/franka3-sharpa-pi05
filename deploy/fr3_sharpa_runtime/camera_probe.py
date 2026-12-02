@@ -30,6 +30,7 @@ def check_serials(expected, observed):
 
 def probe(path, timeout=CAMERA_STARTUP_TIMEOUT_SEC, *, watch=False, alignment_recovery_sec=DEFAULT_RECOVERY_SEC):
     recovery = AlignmentRecovery(alignment_recovery_sec)
+    rosbag_camera_policy = watch and os.environ.get('SHARPA_RECORD_FORMAT') == 'mcap'
     from orbbec_camera_msgs.srv import GetDeviceInfo
     import rclpy
     from rclpy.qos import DurabilityPolicy
@@ -119,7 +120,7 @@ def probe(path, timeout=CAMERA_STARTUP_TIMEOUT_SEC, *, watch=False, alignment_re
             check_serials(expected, serials)
             now_ns = time.monotonic_ns()
             exposure_settled = ready or now_ns - clock_settling.started_ns >= STARTUP_SETTLE_SEC * 1e9
-            if exposure_settled and head_brightness.failed(now_ns):
+            if exposure_settled and not (ready and rosbag_camera_policy) and head_brightness.failed(now_ns):
                 raise RuntimeError("cam0持续严重欠曝，禁止继续部署；"
                                    + json.dumps(head_brightness.diagnostic(now_ns), ensure_ascii=False))
             if not ready and not head_brightness.ready(now_ns):
@@ -142,48 +143,54 @@ def probe(path, timeout=CAMERA_STARTUP_TIMEOUT_SEC, *, watch=False, alignment_re
             if publisher_ids is not None and publisher_ids != current_ids:
                 raise RuntimeError("运行中相机发布者身份发生变化；停止动作，禁止自动接管")
             publisher_ids = current_ids
-            try:
-                selected, alignment = select_aligned_observation(
-                    provider.latest,
-                    provider.histories,
-                    now_ros=node.get_clock().now().nanoseconds,
-                    now_mono=time.monotonic_ns(),
-                )
-            except ValueError as error:
-                if ready:
-                    try:
-                        diagnostic = recovery.wait(
-                            error,
-                            provider.latest,
-                            now_ros=node.get_clock().now().nanoseconds,
-                            now_mono=time.monotonic_ns(),
-                        )
-                    except RuntimeError:
-                        now_ros, now_mono = node.get_clock().now().nanoseconds, time.monotonic_ns()
-                        print(
-                            json.dumps({"event": "camera_alignment_failed", "reason": str(error),
-                                        "topics": {key: {"stamp_ns": stamp_ns(message),
-                                            "source_age_ms": (now_ros - stamp_ns(message)) / 1e6,
-                                            "received_age_ms": (now_mono - received) / 1e6}
-                                            for key, (message, received) in provider.latest.items()}}, ensure_ascii=False),
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        raise
-                    now = time.monotonic()
-                    if last_warning is None or now - last_warning >= 0.1:
-                        diagnostic["history"] = {
-                            key: {
-                                "count": len(history),
-                                "oldest_stamp_ns": min((stamp_ns(e[0]) for e in history), default=None),
-                                "newest_stamp_ns": max((stamp_ns(e[0]) for e in history), default=None),
+            if ready and rosbag_camera_policy:
+                # MCAP applies the original rosbag camera grid/settled-watermark
+                # policy inside its recorder. A read-only identity monitor must
+                # not independently abort at a 200 ms image age or 100 ms spread.
+                selected, alignment = dict(provider.latest), 'rosbag_camera_quality'
+            else:
+                try:
+                    selected, alignment = select_aligned_observation(
+                        provider.latest,
+                        provider.histories,
+                        now_ros=node.get_clock().now().nanoseconds,
+                        now_mono=time.monotonic_ns(),
+                    )
+                except ValueError as error:
+                    if ready:
+                        try:
+                            diagnostic = recovery.wait(
+                                error,
+                                provider.latest,
+                                now_ros=node.get_clock().now().nanoseconds,
+                                now_mono=time.monotonic_ns(),
+                            )
+                        except RuntimeError:
+                            now_ros, now_mono = node.get_clock().now().nanoseconds, time.monotonic_ns()
+                            print(
+                                json.dumps({"event": "camera_alignment_failed", "reason": str(error),
+                                            "topics": {key: {"stamp_ns": stamp_ns(message),
+                                                "source_age_ms": (now_ros - stamp_ns(message)) / 1e6,
+                                                "received_age_ms": (now_mono - received) / 1e6}
+                                                for key, (message, received) in provider.latest.items()}}, ensure_ascii=False),
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            raise
+                        now = time.monotonic()
+                        if last_warning is None or now - last_warning >= 0.1:
+                            diagnostic["history"] = {
+                                key: {
+                                    "count": len(history),
+                                    "oldest_stamp_ns": min((stamp_ns(e[0]) for e in history), default=None),
+                                    "newest_stamp_ns": max((stamp_ns(e[0]) for e in history), default=None),
+                                }
+                                for key, history in provider.histories.items()
                             }
-                            for key, history in provider.histories.items()
-                        }
-                        print(json.dumps(diagnostic, ensure_ascii=False), file=sys.stderr, flush=True)
-                        last_warning = now
-                detail = str(error)
-                continue
+                            print(json.dumps(diagnostic, ensure_ascii=False), file=sys.stderr, flush=True)
+                            last_warning = now
+                    detail = str(error)
+                    continue
             recovered = recovery.recovered(time.monotonic_ns())
             if recovered is not None:
                 print(json.dumps(recovered), file=sys.stderr, flush=True)
