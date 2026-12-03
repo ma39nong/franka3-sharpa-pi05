@@ -131,7 +131,7 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 <label>开始新录制至少需要的可用空间（GiB）<input id="storage_min_free_gib" type="number" min="0" step="1"></label>
 <div class="depth-options"><label><input id="storage_auto_failed" type="checkbox">自动清理确认未开始采集的失败载荷</label><label><input id="storage_auto_archive" type="checkbox">自动上传已评价的 ABCD 原包，校验后释放本机载荷</label></div>
 <p class="muted">服务器路径可修改。已上传内容不同则保留本机并提示冲突，不覆盖。上传期间可继续新一轮采集；本机转换任务运行时暂停空间处理。</p>
-<div class="actions"><button onclick="useDeploymentStorage()">填入当前部署保存目录</button><button onclick="saveStorage()">保存并启用空间策略</button><button onclick="testStorage()">测试 202 连接</button></div>
+<div class="actions"><button onclick="useDeploymentStorage()">填入当前部署保存目录</button><button onclick="saveStorage()">保存并启用空间策略</button><button id="storageTest" onclick="testStorage()">测试 202 连接</button></div><p id="storageConnection" class="muted" role="status">连接测试不会上传或删除数据。</p>
 </details>
 <div class="actions"><button id="storageScan" onclick="storageAction('scan')">扫描占用</button><button id="storageFailed" onclick="storageAction('failed')">清理勾选的无效启动载荷</button><button id="storageArchive" onclick="storageAction('archive')">勾选原包上传并校验后释放</button><button id="storageVideos" onclick="storageAction('videos')">清理勾选的回放 MP4</button></div>
 <p id="storageStatus" class="notice" role="status">正在读取空间策略…</p><p id="storageError" class="error" role="alert"></p>
@@ -510,7 +510,7 @@ function renderStorage(s){
 async function refreshStorage(){if(storageLoading)return;storageLoading=true;try{renderStorage(await api('storage-status'))}catch(e){$('storageError').textContent=e.message}finally{storageLoading=false}}
 function useDeploymentStorage(){$('storage_output').value=$('output').value;$('storage_dagger_output').value=$('dagger_output').value||$('output').value+'/DAgger';}
 async function saveStorage(){try{const value=storageValues();const saved=await api('storage-save',value);storageCfg=saved.settings;renderStorage(saved);$('storageError').textContent='';}catch(e){$('storageError').textContent=e.message}}
-async function testStorage(){try{const r=await api('storage-check',storageValues());$('storageError').textContent=r.rsync?'202 连接成功，Python 和 rsync 可用；未上传数据。':'202 已连接，但缺少 rsync';}catch(e){$('storageError').textContent=e.message}}
+async function testStorage(){const button=$('storageTest'),out=$('storageConnection');button.disabled=true;out.className='muted';out.textContent='正在测试 202 SSH、Python 和 rsync…';const value=storageValues();try{const r=await api('storage-check',value);if(storageKeys.some(k=>storageValues()[k]!==value[k]))throw Error('设置已修改，请重新测试');out.textContent=r.rsync?'202 连接成功，Python 和 rsync 可用；未上传数据。':'202 已连接，但缺少 rsync';out.className=r.rsync?'notice':'error';}catch(e){out.textContent='连接测试失败：'+e.message;out.className='error'}finally{button.disabled=false}}
 async function storageAction(action){try{if(storageCfg&&storageKeys.some(k=>storageValues()[k]!==storageCfg[k]))throw Error('空间策略有修改，请先保存');const ids=Array.from($('storageRows').querySelectorAll('input:checked')).map(e=>e.value);if(action!=='scan'&&!ids.length)throw Error('请先扫描并勾选需要处理的记录');renderStorage(await api('storage-run',{action,ids:action==='scan'?null:ids}));}catch(e){$('storageError').textContent=e.message}}
 function selectedRecording(){return qualityRows.find(r=>r.review_ready)}
 function closeQualityDialog(){
