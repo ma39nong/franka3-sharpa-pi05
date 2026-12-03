@@ -123,17 +123,15 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 </div>
 <section class="card" id="storagePanel" style="margin-bottom:16px" aria-label="录制空间管理">
 <h2>录制空间管理</h2>
-<p class="muted">未开始采集的失败记录只留日志和诊断；已录数据须完成评价，上传 202 并逐文件核对 SHA256 后才释放本机载荷。运行中、仍在导出和证据不明的记录保留。自动处理不会删除共享模型和标定。</p>
-<details><summary>空间策略与 202 存放位置（首次确认后保存启用）</summary>
+<p class="muted">部署端只管理本地无效启动、派生回放和低空间保护。正常原包保留给清洗端自动识别，由清洗端统一上传、转换并释放。运行中、仍在导出和证据不明的记录保留。</p>
+<details><summary>本地清理策略（首次确认后保存启用）</summary>
 <div class="row"><label>部署归档父目录<span class="path"><input id="storage_output"><button onclick="browse('storage_output')">选择</button></span></label><label>DAgger 保存父目录<span class="path"><input id="storage_dagger_output"><button onclick="browse('storage_dagger_output')">选择</button></span></label></div>
-<div class="row"><label>202 主机<input id="storage_host"></label><label>用户名<input id="storage_user"></label><label>SSH 端口<input id="storage_port" type="number" min="1" max="65535"></label></div>
-<label>202 原包目标根目录<input id="storage_remote_root"></label>
 <label>开始新录制至少需要的可用空间（GiB）<input id="storage_min_free_gib" type="number" min="0" step="1"></label>
-<div class="depth-options"><label><input id="storage_auto_failed" type="checkbox">自动清理确认未开始采集的失败载荷</label><label><input id="storage_auto_archive" type="checkbox">自动上传已评价的 ABCD 原包，校验后释放本机载荷</label></div>
-<p class="muted">服务器路径可修改。已上传内容不同则保留本机并提示冲突，不覆盖。上传期间可继续新一轮采集；本机转换任务运行时暂停空间处理。</p>
-<div class="actions"><button onclick="useDeploymentStorage()">填入当前部署保存目录</button><button onclick="saveStorage()">保存并启用空间策略</button><button id="storageTest" onclick="testStorage()">测试 202 连接</button></div><p id="storageConnection" class="muted" role="status">连接测试不会上传或删除数据。</p>
+<div class="depth-options"><label><input id="storage_auto_failed" type="checkbox">自动清理确认未开始采集的失败载荷</label></div>
+<p class="muted">自动策略只处理确认没有真正开始采集的失败记录；回放 MP4 按勾选清理。ABCD 正常原包不由部署端删除。</p>
+<div class="actions"><button onclick="useDeploymentStorage()">填入当前部署保存目录</button><button onclick="saveStorage()">保存并启用空间策略</button></div>
 </details>
-<div class="actions"><button id="storageScan" onclick="storageAction('scan')">扫描占用</button><button id="storageFailed" onclick="storageAction('failed')">清理勾选的无效启动载荷</button><button id="storageArchive" onclick="storageAction('archive')">勾选原包上传并校验后释放</button><button id="storageVideos" onclick="storageAction('videos')">清理勾选的回放 MP4</button></div>
+<div class="actions"><button id="storageScan" onclick="storageAction('scan')">扫描占用</button><button id="storageFailed" onclick="storageAction('failed')">清理勾选的无效启动载荷</button><button id="storageVideos" onclick="storageAction('videos')">清理勾选的回放 MP4</button></div>
 <p id="storageStatus" class="notice" role="status">正在读取空间策略…</p><p id="storageError" class="error" role="alert"></p>
 <div style="max-height:350px;overflow:auto"><table style="width:100%;text-align:left"><thead><tr><th>选择</th><th>录制 / 等级</th><th>状态</th><th>载荷占用</th><th>其中回放</th><th>说明</th></tr></thead><tbody id="storageRows"></tbody></table></div>
 <p class="muted">“回放 MP4”仅指原包外可重新生成的视频，不清除 MCAP、相机原始媒体或训练数据。历史记录缺少“未开始”的明确证据时不会自动删除。</p>
@@ -494,15 +492,15 @@ let qualityRows=[],qualityOutput='',qualityBusy=false,qualityLoading=false,quali
 let qualityReview=null;
 const qualityDismissed=new Set();
 let storageCfg=null,storageRowsKey='',storageLoading=false;
-const storageKeys=['output','dagger_output','host','user','port','remote_root','auto_failed','auto_archive','min_free_gib'];
-function storageValues(){return Object.fromEntries(storageKeys.map(k=>[k,k.startsWith('auto_')?$('storage_'+k).checked:['port','min_free_gib'].includes(k)?Number($('storage_'+k).value):$('storage_'+k).value]));}
+const storageKeys=['output','dagger_output','auto_failed','min_free_gib'];
+function storageValues(){return Object.fromEntries(storageKeys.map(k=>[k,k.startsWith('auto_')?$('storage_'+k).checked:k==='min_free_gib'?Number($('storage_'+k).value):$('storage_'+k).value]));}
 const storageSize=n=>(Number(n||0)/1024**3).toFixed(2)+' GiB';
 function renderStorage(s){
  if(!storageCfg){storageCfg=s.settings;for(const k of storageKeys){const e=$('storage_'+k);if(k.startsWith('auto_'))e.checked=storageCfg[k];else e.value=storageCfg[k];}}
  const j=s.job;const labels={busy:'录制／导出中',failed_unstarted:'未开始采集的失败记录',reviewed:'已收尾、已评价',needs_review:'待评价／待核实',unknown:'证据不足，保留'};
  $('storageStatus').textContent=(s.enabled?'自动空间策略已启用':'自动空间策略未启用，请先确认保存目录')+' · '+j.message+(j.free_gib==null?'':' · 可用 '+j.free_gib.toFixed(1)+' GiB')+' · 本次释放 '+storageSize(j.freed_bytes);
  $('storageError').textContent=(j.errors||[]).join(String.fromCharCode(10));
- for(const id of ['storageScan','storageFailed','storageArchive','storageVideos'])$(id).disabled=s.busy;
+ for(const id of ['storageScan','storageFailed','storageVideos'])$(id).disabled=s.busy;
  const key=JSON.stringify(s.rows);if(key===storageRowsKey)return;storageRowsKey=key;
  const selected=new Set(Array.from($('storageRows').querySelectorAll('input:checked')).map(e=>e.value));$('storageRows').replaceChildren();
  for(const r of s.rows){const tr=document.createElement('tr'),check=document.createElement('input');check.type='checkbox';check.value=r.id;check.setAttribute('aria-label','选择 '+r.episode);check.checked=selected.has(r.id);check.disabled=!r.id||!r.bytes||['busy','unknown'].includes(r.state);const td=document.createElement('td');td.append(check);tr.append(td);for(const value of [r.episode+' / '+(r.grade||'未评级'),labels[r.state]||r.state,storageSize(r.bytes),storageSize(r.video_bytes),r.error||(r.release==='released'?'已记录释放凭据':'')]){const cell=document.createElement('td');cell.textContent=value;tr.append(cell)}tr.title=r.directory;$('storageRows').append(tr);}
@@ -510,7 +508,7 @@ function renderStorage(s){
 async function refreshStorage(){if(storageLoading)return;storageLoading=true;try{renderStorage(await api('storage-status'))}catch(e){$('storageError').textContent=e.message}finally{storageLoading=false}}
 function useDeploymentStorage(){$('storage_output').value=$('output').value;$('storage_dagger_output').value=$('dagger_output').value||$('output').value+'/DAgger';}
 async function saveStorage(){try{const value=storageValues();const saved=await api('storage-save',value);storageCfg=saved.settings;renderStorage(saved);$('storageError').textContent='';}catch(e){$('storageError').textContent=e.message}}
-async function testStorage(){const button=$('storageTest'),out=$('storageConnection');button.disabled=true;out.className='muted';out.textContent='正在测试 202 SSH、Python 和 rsync…';const value=storageValues();try{const r=await api('storage-check',value);if(storageKeys.some(k=>storageValues()[k]!==value[k]))throw Error('设置已修改，请重新测试');out.textContent=r.rsync?'202 连接成功，Python 和 rsync 可用；未上传数据。':'202 已连接，但缺少 rsync';out.className=r.rsync?'notice':'error';}catch(e){out.textContent='连接测试失败：'+e.message;out.className='error'}finally{button.disabled=false}}
+
 async function storageAction(action){try{if(storageCfg&&storageKeys.some(k=>storageValues()[k]!==storageCfg[k]))throw Error('空间策略有修改，请先保存');const ids=Array.from($('storageRows').querySelectorAll('input:checked')).map(e=>e.value);if(action!=='scan'&&!ids.length)throw Error('请先扫描并勾选需要处理的记录');renderStorage(await api('storage-run',{action,ids:action==='scan'?null:ids}));}catch(e){$('storageError').textContent=e.message}}
 function selectedRecording(){return qualityRows.find(r=>r.review_ready)}
 function closeQualityDialog(){
@@ -561,7 +559,7 @@ function renderRecordingQuality(){
  const r=selectedRecording();
  $('editDaggerAnnotation').disabled=qualityBusy||!r?.can_rate||!r?.archive;
  $('qualityEvidence').textContent=r?[
-  r.storage_release?(r.storage_release.evidence?.kind==='202_sha256'?'本机载荷已归档到 202，校验后释放；日志和评价保留。':'未开始采集的失败载荷已清理，日志和诊断保留。'):(r.archive_directory||r.directory),
+  r.storage_release?'本机已清理记录保留日志、诊断及历史凭据。':(r.archive_directory||r.directory),
   r.archive_pending?'等待后台导出完成后归档到 '+r.grade+'/':'',
   '执行：'+r.execution.outcome+' · 录制：'+r.recording_status+' · 评级：'+(r.grade?r.grade+' '+r.label:'待评价'),
   r.annotation?'任务结果：'+(r.review_choices?.outcomes.find(x=>x.value===r.review_outcome)?.label||'已保存'):'任务结果与接管原因：尚未评价',
@@ -863,10 +861,6 @@ def server_for(root, *, port=8766):
                     result = list_recordings(data["output"])
                 elif self.path == '/api/storage-save':
                     result = controller.storage.save(data)
-                elif self.path == '/api/storage-check':
-                    from .storage import settings
-                    from .storage_transfer import call
-                    result = call(settings(data), dict(operation='check'))
                 elif self.path == '/api/storage-run':
                     result = controller.storage.start(data['action'], data.get('ids'))
                 elif self.path == "/api/recording-note":

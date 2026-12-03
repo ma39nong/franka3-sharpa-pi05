@@ -1,17 +1,17 @@
-"""Deployment storage policy: positive no-start evidence or verified remote copies."""
+"""Local deployment housekeeping. Normal recordings belong to the conversion pipeline."""
 from contextlib import suppress
 from collections import Counter
 import json
+import hashlib
 import math
 import os
 from pathlib import Path
-import posixpath
 import re
 import shutil
 import threading
 import time
 
-from . import quality, storage_transfer as transport
+from . import quality
 from .recording import run_report, write_json as atomic_json
 
 PAYLOAD = {'.mcap', '.db3', '.mp4', '.h264', '.avi', '.mkv', '.npy', '.npz', '.parquet', '.png', '.jpg', '.jpeg', '.bin'}
@@ -30,6 +30,14 @@ def write_json(path, value):
         os.close(fd)
 
 
+def sha(path):
+    h = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for block in iter(lambda: stream.read(8 * 1024 * 1024), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
 def read(path, default=None):
     try:
         return json.loads(Path(path).read_text())
@@ -46,20 +54,19 @@ def report(run, name):
 
 def settings(value):
     result = dict(value)
-    if set(result) != {'output', 'dagger_output', 'host', 'user', 'port', 'remote_root', 'auto_failed', 'auto_archive', 'min_free_gib'}:
+    if set(result) != {'output', 'dagger_output', 'auto_failed', 'min_free_gib'}:
         raise ValueError('空间策略字段不完整或存在未知项')
-    for key in ('auto_failed', 'auto_archive'):
+    for key in ('auto_failed',):
         if type(result[key]) is not bool:
             raise ValueError('空间管理开关无效')
     n = result['min_free_gib']
     if type(n) not in (float, int) or not math.isfinite(n) or n < 0:
         raise ValueError('剩余空间阈值必须是非负数')
-    for key in ('output', 'dagger_output', 'remote_root'):
+    for key in ('output', 'dagger_output'):
         p = Path(result[key]).expanduser()
         if not p.is_absolute() or '..' in p.parts or p == Path('/'):
             raise ValueError('请填写明确的绝对目录，不能使用根目录')
         result[key] = str(p)
-    transport.ssh(result)
     return result
 
 
@@ -91,13 +98,14 @@ class StorageManager:
         self.journals = controller.root / '.deployment/storage_receipts'
         from .plan import desktop
         output = str(desktop() / 'Sharpa部署记录')
-        self.cfg = settings({**dict(output=output, dagger_output=output + '/DAgger', host='192.168.10.202',
-            user='user', port=22, remote_root='/data/data-demo/real/tomato/data/mcap/sharpa/full-block-more/dagger-data-early',
-            auto_failed=True, auto_archive=True, min_free_gib=50), **read(self.path)})
+        defaults = dict(output=output, dagger_output=output + '/DAgger', auto_failed=True, min_free_gib=50)
+        saved = read(self.path)
+        # Drop obsolete upload options; they must never survive as hidden behavior.
+        self.cfg = settings({**defaults, **{k: v for k, v in saved.items() if k in defaults}})
         self.enabled = self.path.exists()
         self.lock = threading.RLock()
         self.thread = None
-        self.result = dict(state='idle', message='先扫描占用；启用自动上传后，核验成功才释放原始载荷。')
+        self.result = dict(state='idle', message='只清理无效启动载荷和派生回放；正常原包由清洗端处理。')
         self.last_rows = []
         self.stop = threading.Event()
         self.monitor = None
@@ -213,16 +221,25 @@ class StorageManager:
         """Recheck every selected file before unlinking; retain all logs/metadata."""
         run = Path(row['directory'])
         with self.controller.lock, quality.locked(run):
-            if converter_active():
-                raise ValueError('转换端正在使用本机原包，本次不释放')
+            if evidence['kind'] not in ('positive_no_start_evidence', 'derived_playback_only'):
+                raise ValueError('部署端不负责正常原包释放')
+            if evidence['kind']=='positive_no_start_evidence' and row.get('grade') and converter_active():
+                raise ValueError('已评级记录可能被清洗端使用，暂不清理')
             fresh = self.inspect(run)
             if fresh['id'] != row['id'] or fresh['state'] == 'busy':
                 raise ValueError('录制状态发生变化，未清理')
+            if evidence['kind']=='positive_no_start_evidence' and fresh['state']!='failed_unstarted':
+                raise ValueError('不能清理已开始采集的原包')
+            if evidence['kind']=='derived_playback_only':
+                if any(p not in fresh['side'] or Path(p).suffix.lower()!='.mp4' for p in selected):
+                    raise ValueError('回放清理只能删除原包外的派生 MP4')
+                if fresh['recording_status']!='COMPLETE' or not any(p.suffix.lower() in ('.mcap','.db3') and p.stat().st_size>0 for p in safe_files(Path(fresh['raw']))):
+                    raise ValueError('缺少可重新生成回放的完整原包，保留视频')
             if any(name not in fresh['files'] for name in selected):
                 raise ValueError('清理清单发生变化')
             for item in selected.values():
                 p = Path(item['file'])
-                if p.stat().st_size != item['size'] or transport.sha(p) != item['sha256']:
+                if p.stat().st_size != item['size'] or sha(p) != item['sha256']:
                     raise ValueError('清理前本机文件变化：' + str(p))
             self.journals.mkdir(parents=True, exist_ok=True)
             journal = self.journals / (row['id'] + '.json')
@@ -247,97 +264,34 @@ class StorageManager:
                 write_json(run / 'storage_release.json', dict(state='released', evidence=evidence, receipt=str(journal), freed_bytes=data['freed_bytes']))
         return data['freed_bytes'] - before
 
-    def archive(self, row):
-        cfg = self.cfg
-        run, raw = Path(row['directory']), Path(row['raw'])
-        q = row['quality']
-        if row['state'] != 'reviewed' or not raw.is_dir() or not row['bytes']:
-            raise ValueError('仅已收尾、已评价的原包可以上传后释放')
-        dest = Path(cfg['remote_root']) / q['grade'] / row['episode'] if q.get('archive') else Path(cfg['remote_root']) / 'deployment' / run.parent.name / (run.name + '-' + row['id'])
-        manifests = []
-        info = read(raw / 'episode.json')
-        from .mcap_storage import digest
-        units = {}
-        for ref in info.get('assets', {}).values():
-            if not isinstance(ref, dict) or not ref.get('path'):
-                raise ValueError('共享资产引用缺失')
-            if Path(ref['path']).is_absolute():
-                raise ValueError('共享资产必须使用归档相对引用')
-            target = (raw / ref['path']).resolve(strict=True)
-            if not ref.get('sha256') or digest(target) != ref['sha256']:
-                raise ValueError('共享资产校验失败：' + str(target))
-            if target.is_relative_to(raw):
-                continue
-            if not any(p.name in ('assets', '_shared') for p in target.parents):
-                raise ValueError('共享资产不在已知资产目录内')
-            unit = next((p for p in (target, *target.parents) if re.fullmatch('[a-f0-9]{64}', p.name)), target if target.is_dir() else target.parent)
-            units[str(unit)] = unit
-        for unit in units.values():
-            target = posixpath.normpath(str(dest / os.path.relpath(unit, raw)))
-            manifest = transport.files(unit)
-            transport.transfer(cfg, unit, target, manifest)
-            manifests.append(dict(source=str(unit), destination=target, files=manifest))
-        manifest = transport.files(raw)
-        transport.transfer(cfg, raw, dest, manifest)
-        manifests.append(dict(source=str(raw), destination=str(dest), files=manifest))
-        # Extra run videos and logs are independent of the standard episode manifest.
-        side = sorted(Path(p) for p in row['side'])
-        if side:
-            extra = [dict(path=p.relative_to(run).as_posix(), size=p.stat().st_size, sha256=transport.sha(p)) for p in side]
-            extra_dest = Path(cfg['remote_root']) / '.deployment-runs' / row['id']
-            transport.transfer(cfg, run, extra_dest, extra)
-            manifests.append(dict(source=str(run), destination=str(extra_dest), files=extra))
-        for unit in manifests:
-            for item in unit['files']:
-                p = Path(unit['source']) / item['path']
-                if p.stat().st_size != item['size'] or transport.sha(p) != item['sha256']:
-                    raise ValueError('上传核验期间本机内容变化，未释放')
-        # Independently re-read remote content immediately before local deletion.
-        for unit in manifests:
-            transport.call(cfg, dict(operation='verify', destination=unit['destination'], files=unit['files']))
-        uploaded = {str(Path(unit['source']) / item['path']): item for unit in manifests for item in unit['files']}
-        selected = {p: dict(file=p, size=uploaded[p]['size'], sha256=uploaded[p]['sha256']) for p in row['files']}
-        return self.release(row, selected, dict(kind='202_sha256', server={k: cfg[k] for k in ('host', 'user', 'port')}, archives=manifests))
-
     def resume(self, row, action='auto'):
         previous = read(self.journals / (row['id'] + '.json'))
         if previous.get('state') != 'verified':
             return None
         evidence = previous['evidence']
         allowed = {
-            '202_sha256': action == 'archive' or action == 'auto' and self.cfg['auto_archive'],
             'positive_no_start_evidence': action == 'failed' or action == 'auto' and self.cfg['auto_failed'],
             'derived_playback_only': action == 'videos',
         }
         if not allowed.get(evidence['kind'], False):
             return None
-        if evidence['kind'] == '202_sha256':
-            server = evidence['server']
-            if server != {k: self.cfg[k] for k in ('host', 'user', 'port')}:
-                raise ValueError('服务器设置已改变，不释放旧上传记录')
-            for unit in evidence['archives']:
-                transport.call(server, dict(operation='verify', destination=unit['destination'], files=unit['files']))
-        elif evidence['kind'] == 'positive_no_start_evidence' and row['state'] != 'failed_unstarted':
+        if evidence['kind'] == 'positive_no_start_evidence' and row['state'] != 'failed_unstarted':
             raise ValueError('未开始采集的证据已变化')
         selected = {k: v for k, v in previous['files'].items() if Path(k).exists()}
         return self.release(row, selected, evidence)
 
     @staticmethod
     def selected(paths):
-        return {p: dict(file=p, size=Path(p).stat().st_size, sha256=transport.sha(p)) for p in paths}
+        return {p: dict(file=p, size=Path(p).stat().st_size, sha256=sha(p)) for p in paths}
 
     def start(self, action, ids=None):
-        if action not in ('scan', 'failed', 'videos', 'archive', 'auto'):
+        if action not in ('scan', 'failed', 'videos', 'auto'):
             raise ValueError('未知空间管理操作')
         if ids is not None and (not isinstance(ids, list) or len(ids) > 10000 or any(not isinstance(i, str) for i in ids)):
             raise ValueError('录制选择无效')
         with self.controller.lock, self.lock:
             if self.busy():
                 raise ValueError('已有空间管理任务，请等待完成')
-            # A second local consumer must not lose its source while converting.
-            if action != 'scan':
-                if converter_active():
-                    raise ValueError('转换端正在处理本机数据，请先停止并等待转换收尾')
             self.result = dict(state='running', message='正在扫描录制占用…', freed_bytes=0, errors=[])
             def work():
                 try:
@@ -353,13 +307,10 @@ class StorageManager:
                                 amount = resumed
                             elif row['state'] == 'failed_unstarted' and (action == 'failed' or action == 'auto' and self.cfg['auto_failed']):
                                 amount = self.release(row, self.selected(row['files']), dict(kind='positive_no_start_evidence'))
-                            elif action == 'archive' or action == 'auto' and self.cfg['auto_archive']:
-                                if row['state'] == 'reviewed':
-                                    amount = self.archive(row)
                             elif action == 'videos' and row['state'] in ('reviewed', 'failed_unstarted'):
                                 # Only derived run-side MP4s, never camera media inside the raw episode.
                                 if row['recording_status'] != 'COMPLETE' or not any(p.suffix.lower() in ('.mcap', '.db3') and p.stat().st_size > 0 for p in safe_files(Path(row['raw']))):
-                                    raise ValueError('本机缺少可重新生成回放的原包，保留视频；请使用上传核验后释放')
+                                    raise ValueError('本机缺少已确认完整的原包，保留视频；正常原包请交给清洗端处理')
                                 paths = [p for p in row['files'] if p in row['side'] and Path(p).suffix.lower() == '.mp4']
                                 amount = self.release(row, self.selected(paths), dict(kind='derived_playback_only'))
                             self.result['freed_bytes'] += amount
@@ -376,7 +327,7 @@ class StorageManager:
     def start_monitor(self):
         def monitor():
             while not self.stop.wait(60):
-                if self.enabled and not self.busy() and (self.cfg['auto_failed'] or self.cfg['auto_archive']):
+                if self.enabled and not self.busy() and self.cfg['auto_failed']:
                     with suppress(ValueError):
                         self.start('auto')
         self.monitor = threading.Thread(target=monitor, name='deployment-storage-monitor', daemon=True)
