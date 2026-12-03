@@ -15,6 +15,7 @@ import uuid
 from .plan import DeploymentSettings, allocate_run, plan_environment
 from .recording import mark_stop, rpc, write_json, compact_run, compact_finalize, COMPACT_HEADER, run_report
 from .model_process import RecoveredModel, recover_ui_model
+from .storage import report as storage_report
 from deploy.fr3_sharpa_runtime.camera_lease import CameraLease, LEASE_ENV
 
 
@@ -131,6 +132,8 @@ class DeploymentController:
         self.dagger_endpoint = self.dagger_run_id = self.dagger_last = None
         from .agent import AgentSupervisor
         self.agent = AgentSupervisor(self)
+        from .storage import StorageManager
+        self.storage = StorageManager(self)
 
     def update(self, phase, message, **fields):
         with self.lock:
@@ -411,6 +414,8 @@ class DeploymentController:
             if self.recorder and self.recorder.poll() is None:
                 raise ValueError("上一录制器仍在收尾，请等待或检查运行日志")
             plan = self.preview(values)
+            if operation == 'execute':
+                self.storage.guard_start(plan)
             if operation=='execute' and plan['settings'].get('dagger'):
                 from .quality import require_previous_classified
                 require_previous_classified(plan['settings']['output'],previous=self.execution_directory)
@@ -836,7 +841,8 @@ class DeploymentController:
                     failure = f"{failure or ''} 标签导出提交失败：{error}；原始记录保留"
             if self.recorder and self.recorder.poll() is None:
                 failure = failure or "录制器仍在收尾"
-            elif any((directory / name / "metadata.yaml").is_file() for name in ('rosbag','mcap')):
+            elif any((directory / name / "metadata.yaml").is_file() for name in ('rosbag','mcap')) and (
+                    storage_report(directory, 'recording.json').get('started_unix_ns') is not None):
                 try:
                     self._queue_export(directory, dict(env))
                 except Exception as error:
@@ -883,6 +889,13 @@ class DeploymentController:
                         failure or ("人工停止，执行、失能确认和硬件清理已完成；本次运行正常结束" if operator_finished
                                     else "执行、失能确认和硬件清理已完成；可重新选择Home/Current启动"), running=False)
             compact_finalize(directory)
+            # Positive evidence for hardware/startup failures before a recorder existed.
+            recording = storage_report(directory, 'recording.json') if self.recorder else {}
+            write_json(directory / 'capture_lifecycle.json', dict(
+                never_started=(not runtime_started and self.recorder is None) or
+                    ('started_unix_ns' in recording and recording.get('status') in ('NOT_STARTED', 'FAILED')
+                     and recording.get('started_unix_ns') is None and not any(recording.get('counts', {}).values())),
+                recorder_closed=self.recorder is None or self.recorder.poll() is not None))
 
 
 def main():

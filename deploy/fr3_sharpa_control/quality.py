@@ -267,14 +267,18 @@ def summary(directory):
     archive_pending = bool(storage and value["grade"] and archive_directory.parent.name != value["grade"])
     from .operator_review import choices, outcome
     review_choices=choices(directory,value) if value.get('archive') else None
+    release = json.loads((directory/'storage_release.json').read_text()) if (directory/'storage_release.json').is_file() else None
+    if release:
+        warnings.append('本机原始载荷已释放或正在释放；日志、评价及空间管理凭据保留')
     return {**value, **postflight, "directory": str(directory),
+            "storage_release":release,
             "review_choices":review_choices,"review_outcome":outcome(value.get('annotation')),
             "intervention_ids": recording.get('intervention_ids'),
             "archive_directory": str(archive_directory) if storage else None,
             "archive_pending": archive_pending, "recording_status": bag_status,
             "recording_error": recording.get("error"), "counts": recording.get("counts", {}),
             "has_recording": available,
-            "can_rate": bool(value["review_ready"] and available),
+            "can_rate": bool(value["review_ready"] and available and not release),
             "warnings": warnings,
             "training_validation": "UNVERIFIED"}
 

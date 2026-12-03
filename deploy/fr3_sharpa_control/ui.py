@@ -121,6 +121,23 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 <p class="muted">评级独立于执行结果和录制完整性。DAgger 按评级归档本轮样本到等级/episodeXX，D 保留数据；评级不表示已通过训练数据校验。后台导出完成后移动。</p><div id="qualityError" class="error" role="alert"></div>
 </section>
 </div>
+<section class="card" id="storagePanel" style="margin-bottom:16px" aria-label="录制空间管理">
+<h2>录制空间管理</h2>
+<p class="muted">未开始采集的失败记录只留日志和诊断；已录数据须完成评价，上传 202 并逐文件核对 SHA256 后才释放本机载荷。运行中、仍在导出和证据不明的记录保留。自动处理不会删除共享模型和标定。</p>
+<details><summary>空间策略与 202 存放位置（首次确认后保存启用）</summary>
+<div class="row"><label>部署归档父目录<span class="path"><input id="storage_output"><button onclick="browse('storage_output')">选择</button></span></label><label>DAgger 保存父目录<span class="path"><input id="storage_dagger_output"><button onclick="browse('storage_dagger_output')">选择</button></span></label></div>
+<div class="row"><label>202 主机<input id="storage_host"></label><label>用户名<input id="storage_user"></label><label>SSH 端口<input id="storage_port" type="number" min="1" max="65535"></label></div>
+<label>202 原包目标根目录<input id="storage_remote_root"></label>
+<label>开始新录制至少需要的可用空间（GiB）<input id="storage_min_free_gib" type="number" min="0" step="1"></label>
+<div class="depth-options"><label><input id="storage_auto_failed" type="checkbox">自动清理确认未开始采集的失败载荷</label><label><input id="storage_auto_archive" type="checkbox">自动上传已评价的 ABCD 原包，校验后释放本机载荷</label></div>
+<p class="muted">服务器路径可修改。已上传内容不同则保留本机并提示冲突，不覆盖。上传期间可继续新一轮采集；本机转换任务运行时暂停空间处理。</p>
+<div class="actions"><button onclick="useDeploymentStorage()">填入当前部署保存目录</button><button onclick="saveStorage()">保存并启用空间策略</button><button onclick="testStorage()">测试 202 连接</button></div>
+</details>
+<div class="actions"><button id="storageScan" onclick="storageAction('scan')">扫描占用</button><button id="storageFailed" onclick="storageAction('failed')">清理勾选的无效启动载荷</button><button id="storageArchive" onclick="storageAction('archive')">勾选原包上传并校验后释放</button><button id="storageVideos" onclick="storageAction('videos')">清理勾选的回放 MP4</button></div>
+<p id="storageStatus" class="notice" role="status">正在读取空间策略…</p><p id="storageError" class="error" role="alert"></p>
+<div style="max-height:350px;overflow:auto"><table style="width:100%;text-align:left"><thead><tr><th>选择</th><th>录制 / 等级</th><th>状态</th><th>载荷占用</th><th>其中回放</th><th>说明</th></tr></thead><tbody id="storageRows"></tbody></table></div>
+<p class="muted">“回放 MP4”仅指原包外可重新生成的视频，不清除 MCAP、相机原始媒体或训练数据。历史记录缺少“未开始”的明确证据时不会自动删除。</p>
+</section>
 <section class="dashboard-row logs" id="logs" aria-label="三个终端日志">
 <article class="card" id="terminal-hardware"><h2>终端一 · 硬件日志</h2><pre id="log-hardware" role="log" aria-label="硬件日志">尚无硬件日志</pre></article>
 <article class="card" id="terminal-inference"><h2>终端二 · 推理日志</h2><pre id="log-inference" role="log" aria-label="推理日志">尚无推理日志</pre></article>
@@ -476,6 +493,25 @@ for(let f of fields)$(f).disabled=busy;if(!busy){$('steps').disabled=false;$('sp
 let qualityRows=[],qualityOutput='',qualityBusy=false,qualityLoading=false,qualityRefreshAt=0;
 let qualityReview=null;
 const qualityDismissed=new Set();
+let storageCfg=null,storageRowsKey='',storageLoading=false;
+const storageKeys=['output','dagger_output','host','user','port','remote_root','auto_failed','auto_archive','min_free_gib'];
+function storageValues(){return Object.fromEntries(storageKeys.map(k=>[k,k.startsWith('auto_')?$('storage_'+k).checked:['port','min_free_gib'].includes(k)?Number($('storage_'+k).value):$('storage_'+k).value]));}
+const storageSize=n=>(Number(n||0)/1024**3).toFixed(2)+' GiB';
+function renderStorage(s){
+ if(!storageCfg){storageCfg=s.settings;for(const k of storageKeys){const e=$('storage_'+k);if(k.startsWith('auto_'))e.checked=storageCfg[k];else e.value=storageCfg[k];}}
+ const j=s.job;const labels={busy:'录制／导出中',failed_unstarted:'未开始采集的失败记录',reviewed:'已收尾、已评价',needs_review:'待评价／待核实',unknown:'证据不足，保留'};
+ $('storageStatus').textContent=(s.enabled?'自动空间策略已启用':'自动空间策略未启用，请先确认保存目录')+' · '+j.message+(j.free_gib==null?'':' · 可用 '+j.free_gib.toFixed(1)+' GiB')+' · 本次释放 '+storageSize(j.freed_bytes);
+ $('storageError').textContent=(j.errors||[]).join(String.fromCharCode(10));
+ for(const id of ['storageScan','storageFailed','storageArchive','storageVideos'])$(id).disabled=s.busy;
+ const key=JSON.stringify(s.rows);if(key===storageRowsKey)return;storageRowsKey=key;
+ const selected=new Set(Array.from($('storageRows').querySelectorAll('input:checked')).map(e=>e.value));$('storageRows').replaceChildren();
+ for(const r of s.rows){const tr=document.createElement('tr'),check=document.createElement('input');check.type='checkbox';check.value=r.id;check.setAttribute('aria-label','选择 '+r.episode);check.checked=selected.has(r.id);check.disabled=!r.id||!r.bytes||['busy','unknown'].includes(r.state);const td=document.createElement('td');td.append(check);tr.append(td);for(const value of [r.episode+' / '+(r.grade||'未评级'),labels[r.state]||r.state,storageSize(r.bytes),storageSize(r.video_bytes),r.error||(r.release==='released'?'已记录释放凭据':'')]){const cell=document.createElement('td');cell.textContent=value;tr.append(cell)}tr.title=r.directory;$('storageRows').append(tr);}
+}
+async function refreshStorage(){if(storageLoading)return;storageLoading=true;try{renderStorage(await api('storage-status'))}catch(e){$('storageError').textContent=e.message}finally{storageLoading=false}}
+function useDeploymentStorage(){$('storage_output').value=$('output').value;$('storage_dagger_output').value=$('dagger_output').value||$('output').value+'/DAgger';}
+async function saveStorage(){try{const value=storageValues();const saved=await api('storage-save',value);storageCfg=saved.settings;renderStorage(saved);$('storageError').textContent='';}catch(e){$('storageError').textContent=e.message}}
+async function testStorage(){try{const r=await api('storage-check',storageValues());$('storageError').textContent=r.rsync?'202 连接成功，Python 和 rsync 可用；未上传数据。':'202 已连接，但缺少 rsync';}catch(e){$('storageError').textContent=e.message}}
+async function storageAction(action){try{if(storageCfg&&storageKeys.some(k=>storageValues()[k]!==storageCfg[k]))throw Error('空间策略有修改，请先保存');const ids=Array.from($('storageRows').querySelectorAll('input:checked')).map(e=>e.value);if(action!=='scan'&&!ids.length)throw Error('请先扫描并勾选需要处理的记录');renderStorage(await api('storage-run',{action,ids:action==='scan'?null:ids}));}catch(e){$('storageError').textContent=e.message}}
 function selectedRecording(){return qualityRows.find(r=>r.review_ready)}
 function closeQualityDialog(){
  if(qualityBusy)return;
@@ -525,7 +561,7 @@ function renderRecordingQuality(){
  const r=selectedRecording();
  $('editDaggerAnnotation').disabled=qualityBusy||!r?.can_rate||!r?.archive;
  $('qualityEvidence').textContent=r?[
-  r.archive_directory||r.directory,
+  r.storage_release?(r.storage_release.evidence?.kind==='202_sha256'?'本机载荷已归档到 202，校验后释放；日志和评价保留。':'未开始采集的失败载荷已清理，日志和诊断保留。'):(r.archive_directory||r.directory),
   r.archive_pending?'等待后台导出完成后归档到 '+r.grade+'/':'',
   '执行：'+r.execution.outcome+' · 录制：'+r.recording_status+' · 评级：'+(r.grade?r.grade+' '+r.label:'待评价'),
   r.annotation?'任务结果：'+(r.review_choices?.outcomes.find(x=>x.value===r.review_outcome)?.label||'已保存'):'任务结果与接管原因：尚未评价',
@@ -693,12 +729,13 @@ async function browse(target,file=false){if(busy)return;pickerTarget=target;pick
 async function loadDirectory(){try{let d=await api('browse?path='+encodeURIComponent($('browsePath').value));$('browsePath').value=d.path;let box=$('entries');box.replaceChildren();for(let item of d.entries){let b=document.createElement('button');b.textContent=(item.directory?'📁 ':'📄 ')+item.name;b.onclick=()=>{if(item.directory){$('browsePath').value=item.path;loadDirectory()}else if(pickerFile)choosePath(item.path)};box.append(b)}}catch(e){failure(e)}}
 function upDirectory(){let p=$('browsePath').value;$('browsePath').value=p.slice(0,p.lastIndexOf('/'))||'/';loadDirectory()}
 function choosePath(path){$(pickerTarget).value=path;$('picker').close();invalidate();if(pickerTarget==='dagger_output')saveControlPreferences({dagger_output:path});if(pickerTarget==='repository')repositoryChanged();if(['checkpoint','training_record'].includes(pickerTarget)){modelTypeChanged();$('identity').textContent='权重配置已更改，请重新核对'}}
-(async()=>{let d=await api('info');token=d.token;taskCatalogs=d.task_catalogs||{};agentPresets=d.agent_presets||{};lastAgentProvider=d.agent_defaults?.provider||'mengxiang';for(let [k,id]of Object.entries(agentFields))$(id).value=d.agent_defaults?.[k]||'';updateAgentChoice();for(let [k,v] of Object.entries(d.defaults||{}))if(fields.includes(k)){if(['record','recovery_confirmed','dagger','dagger_head_depth','dagger_wrist_depth','dagger_tactile'].includes(k))$(k).checked=v;else $(k).value=v}let savedSteps=$('steps').value;modeChanged();$('steps').value=savedSteps;for(let f of fields)$(f).addEventListener('input',invalidate);$('model_type').addEventListener('change',()=>modelTypeChanged(true));for(let f of ['checkpoint','training_record','train_rtc_max_delay','model_type','rtc_initial_delay_steps'])$(f).addEventListener('input',()=>{modelTypeChanged();$('identity').textContent='权重配置已更改，请重新核对';});$('repository').addEventListener('input',()=>{clearTimeout(repoTimer);repoTimer=setTimeout(repositoryChanged,350)});$('repository').addEventListener('change',repositoryChanged);$('image_input').addEventListener('change',()=>{inspectedViews=null;updateDeploymentFields();invalidate()});$('task_mode').addEventListener('change',taskModeChanged);taskModeChanged();modelTypeChanged();restoreControlPreferences({...d.task_setup_defaults,...d.ui_preferences});renderDaggerTaskSetup();await repositoryChanged();showLog('execution');await refresh();setInterval(refresh,1500);setInterval(refreshTask,250)})().catch(failure);
+(async()=>{let d=await api('info');token=d.token;taskCatalogs=d.task_catalogs||{};agentPresets=d.agent_presets||{};lastAgentProvider=d.agent_defaults?.provider||'mengxiang';for(let [k,id]of Object.entries(agentFields))$(id).value=d.agent_defaults?.[k]||'';updateAgentChoice();for(let [k,v] of Object.entries(d.defaults||{}))if(fields.includes(k)){if(['record','recovery_confirmed','dagger','dagger_head_depth','dagger_wrist_depth','dagger_tactile'].includes(k))$(k).checked=v;else $(k).value=v}let savedSteps=$('steps').value;modeChanged();$('steps').value=savedSteps;for(let f of fields)$(f).addEventListener('input',invalidate);$('model_type').addEventListener('change',()=>modelTypeChanged(true));for(let f of ['checkpoint','training_record','train_rtc_max_delay','model_type','rtc_initial_delay_steps'])$(f).addEventListener('input',()=>{modelTypeChanged();$('identity').textContent='权重配置已更改，请重新核对';});$('repository').addEventListener('input',()=>{clearTimeout(repoTimer);repoTimer=setTimeout(repositoryChanged,350)});$('repository').addEventListener('change',repositoryChanged);$('image_input').addEventListener('change',()=>{inspectedViews=null;updateDeploymentFields();invalidate()});$('task_mode').addEventListener('change',taskModeChanged);taskModeChanged();modelTypeChanged();restoreControlPreferences({...d.task_setup_defaults,...d.ui_preferences});renderDaggerTaskSetup();await repositoryChanged();showLog('execution');await refresh();await refreshStorage();setInterval(refreshStorage,5000);setInterval(refresh,1500);setInterval(refreshTask,250)})().catch(failure);
 </script></html>"""
 
 
 def server_for(root, *, port=8766):
     controller = DeploymentController(root)
+    controller.storage.start_monitor()
     token = secrets.token_urlsafe(32)
     defaults = {"repository": str(root), "output": str(desktop() / "Sharpa部署记录"), "steps": 15, "rounds": 0, "task_mode": "none", "initial_stage": "pickup_1", "prompt": DEFAULT_PROMPT, "image_input": "auto",
                 "model_type": "auto", "mode": "rtc", "speed": "fast", "initialization": "current"}
@@ -765,6 +802,8 @@ def server_for(root, *, port=8766):
                                     "dagger": controller.dagger_status()})
                 elif parsed.path == "/api/status":
                     self.send(200, controller.snapshot())
+                elif parsed.path == '/api/storage-status':
+                    self.send(200, controller.storage.status())
                 elif parsed.path == "/api/repository":
                     value = parse_qs(parsed.query).get("path", [str(root)])[0]
                     self.send(200, repository_info(value))
@@ -822,6 +861,14 @@ def server_for(root, *, port=8766):
                 elif self.path == "/api/recordings":
                     from .quality import list_recordings
                     result = list_recordings(data["output"])
+                elif self.path == '/api/storage-save':
+                    result = controller.storage.save(data)
+                elif self.path == '/api/storage-check':
+                    from .storage import settings
+                    from .storage_transfer import call
+                    result = call(settings(data), dict(operation='check'))
+                elif self.path == '/api/storage-run':
+                    result = controller.storage.start(data['action'], data.get('ids'))
                 elif self.path == "/api/recording-note":
                     from .quality import update_note
                     result = update_note(data["output"], data["relative"], run_id=data["run_id"],
@@ -859,6 +906,7 @@ def main():
         if closing.is_set():
             return
         closing.set()
+        server.controller.storage.stop.set()
         def finish():
             server.controller.agent.stop()
             if server.controller.agent.thread:
@@ -876,6 +924,8 @@ def main():
             if server.controller.model is not None:
                 server.controller.close_model()
             server.controller.wait_exports()
+            if server.controller.storage.thread:
+                server.controller.storage.thread.join()
             server.shutdown()
         threading.Thread(target=finish, daemon=True).start()
     signal.signal(signal.SIGINT, shutdown)
