@@ -116,10 +116,7 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 <button id="daggerFollowRight" onclick="toggleFollowing('right')" disabled title="C 踏板切换右侧跟随／保持">右侧开始跟随</button>
 </div>
 <p class="muted">Space 踏板切换双侧接管／恢复策略；L 踏板开始当前阶段，再踩一次停止执行。A 踏板切换左侧跟随／保持，C 踏板切换右侧跟随／保持。未开始跟随的一侧保持使能并持续保持原目标。恢复策略前自动停止跟随并等待保持确认。请让部署页面获得焦点，编辑输入框或弹窗打开时踏板停用，长踩只触发一次。</p><div id="daggerError" class="error" role="alert"></div>
-<label for="qualityNote">最近一条录制的批注（可选）</label><textarea id="qualityNote" rows="2" maxlength="2000" placeholder="填写最近一次录制的批注"></textarea>
-<div class="actions"><button id="editDaggerAnnotation" onclick="editDaggerAnnotation()" disabled>填写／修改任务结果与接管原因</button></div>
-<div class="actions" style="margin-top:10px"><button id="submitQualityNote" onclick="submitQualityNote()" disabled>提交批注</button></div>
-<p id="qualityNoteStatus" class="muted" role="status" aria-live="polite"></p>
+<div class="actions"><button id="editDaggerAnnotation" onclick="editDaggerAnnotation()" disabled>查看／修改最近一次评价</button></div>
 <p id="qualityEvidence" class="notice" role="status">等待录制收尾。</p>
 <p class="muted">评级独立于执行结果和录制完整性。DAgger 按评级归档本轮样本到等级/episodeXX，D 保留数据；评级不表示已通过训练数据校验。后台导出完成后移动。</p><div id="qualityError" class="error" role="alert"></div>
 </section>
@@ -526,10 +523,7 @@ function daggerAnnotationValue(){
 }
 function renderRecordingQuality(){
  const r=selectedRecording();
- $('qualityNote').disabled=qualityBusy||!r?.can_rate;
  $('editDaggerAnnotation').disabled=qualityBusy||!r?.can_rate||!r?.archive;
- $('submitQualityNote').disabled=qualityBusy||!r?.can_rate||!r?.grade||!$('qualityNote').value.trim();
- $('submitQualityNote').textContent=qualityBusy?'保存中…':'提交批注';
  $('qualityEvidence').textContent=r?[
   r.archive_directory||r.directory,
   r.archive_pending?'等待后台导出完成后归档到 '+r.grade+'/':'',
@@ -546,12 +540,7 @@ async function refreshRecordings(force=false){
  try{
   const rows=await api('recordings',{output});if(output!==$('output').value)return;
   rows.sort((a,b)=>(b.execution.ended_unix_ns||0)-(a.execution.ended_unix_ns||0));
-  const previous=selectedRecording(),changedRoot=output!==qualityOutput;
   qualityRows=rows;qualityOutput=output;
-  const current=selectedRecording();
-  if(changedRoot||previous?.run_id!==current?.run_id){
-   $('qualityNote').value='';$('qualityNoteStatus').textContent='';
-  }
   renderRecordingQuality();
   const pending=rows.find(r=>r.archive&&r.can_rate&&!r.history.some(e=>!e.automatic)&&!qualityDismissed.has(r.run_id));
   if(!executionActive&&pending)showQualityDialog(pending,output);
@@ -572,25 +561,6 @@ async function rateRecording(grade){
   await refreshRecordings(true);renderRecordingQuality();
  }
 }
-async function submitQualityNote(){
- const r=selectedRecording();if(qualityBusy||!r?.can_rate||!r?.grade||!$('qualityNote').value.trim())return;
- const output=qualityOutput,note=$('qualityNote').value;
- const feedback=$('qualityNoteStatus');
- qualityBusy=true;renderRecordingQuality();
- feedback.className='muted';feedback.textContent='正在保存批注…';
- try{
-  $('qualityError').textContent='';
-  await api('recording-note',{output,relative:r.relative,run_id:r.run_id,expected_revision:r.revision,note});
-  $('qualityNote').value='';
-  feedback.textContent='批注已保存至 '+(r.archive?.episode||r.relative)+'。';
- }catch(e){
-  feedback.className='error';feedback.textContent='批注保存失败：'+e.message+'。输入内容已保留，请重试。';
- }
- finally{qualityBusy=false;await refreshRecordings(true);renderRecordingQuality()}
-}
-$('qualityNote').addEventListener('input',()=>{
- $('qualityNoteStatus').textContent='';renderRecordingQuality();
-});
 $('qualityDialog').addEventListener('cancel',event=>{event.preventDefault();if(!qualityBusy)closeQualityDialog()});
 
 let agentPresets={},agentProviderCache={},lastAgentProvider='mengxiang';
