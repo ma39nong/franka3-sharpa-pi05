@@ -215,6 +215,8 @@ class McapEpisode:
                     'commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=Path(__file__).resolve().parents[2],text=True).strip()},
                     assets={key: {'path': os.path.relpath(path, self.target), 'sha256': digest(path)}
                             for key,path in self.assets.items()})
+        if info.get('source_type') == 'hg_dagger':
+            info.update(task_result=None, end_reason=None)
         if error: info['recording_error'] = str(error)
         write_json(self.directory/'episode.json', info)
         total = sum(row['message_count'] for row in self.stats.values())

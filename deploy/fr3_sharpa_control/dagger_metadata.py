@@ -62,7 +62,8 @@ def validate_annotation(value, identifiers):
     """Require a complete explicit annotation, never parse free-form notes."""
     if not isinstance(value, dict) or set(value) != {'task_result', 'end_reason', 'dagger'}:
         raise ValueError('标注必须含 task_result、end_reason 和 dagger')
-    if value['task_result'] not in RESULTS or value['end_reason'] not in END_REASONS:
+    nullable = value['task_result'] is None and value['end_reason'] is None
+    if not nullable and (value['task_result'] not in RESULTS or value['end_reason'] not in END_REASONS):
         raise ValueError('任务结果或结束类型无效')
     dagger = value['dagger']
     required={'round', 'scenario_tag', 'task_card_ref', 'segments', 'end_failure_code'}
@@ -70,7 +71,7 @@ def validate_annotation(value, identifiers):
         raise ValueError('DAgger 标注字段须符合 v0.5 规范')
     failure = dagger['end_failure_code']
     if failure is not None and (not isinstance(failure, str) or not FAILURE.fullmatch(failure)):
-        raise ValueError('失败编码格式应为 F01_left_pick_offset；不明原因可填 F99_other')
+        raise ValueError('接管原因编码格式应为 F01_early 等登记表中的编码')
     if value['task_result'] == 'failure' and not failure:
         raise ValueError('任务失败必须填写失败编码，不明原因可填 F99_other')
     if value['task_result'] != 'failure' and failure is not None:
@@ -97,7 +98,7 @@ def validate_annotation(value, identifiers):
         if type(row['intervention_id']) is not int:
             raise ValueError('接管编号必须为整数')
         if not isinstance(row['failure_code'], str) or not FAILURE.fullmatch(row['failure_code']):
-            raise ValueError('每次接管必须填写失败编码，不明原因可填 F99_other')
+            raise ValueError('每次接管必须填写原因编码；不明原因可填 F04_other')
         actual.append(row['intervention_id'])
     if len(set(actual)) != len(actual) or set(actual) != set(identifiers):
         raise ValueError('接管标注必须与实际 human_start 编号一一对应')

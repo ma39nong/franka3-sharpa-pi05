@@ -171,8 +171,8 @@ def compact_finalize(directory):
                     episode['annotation_revision']=value['revision']
                 if value.get('task_card_asset'):
                     episode.setdefault('assets',{})['task_card_ref']=value['task_card_asset']
-                episode.setdefault('task_result','unknown')
-                episode.setdefault('end_reason','operator_stop')
+                episode.setdefault('task_result',None if value.get('archive') else 'unknown')
+                episode.setdefault('end_reason',None if value.get('archive') else 'operator_stop')
                 episode['execution_stop_reason']=value.get('execution',{}).get('reason')
                 episode.setdefault('recording_id',value['run_id'])
                 episode.setdefault('source_type','hg_dagger' if value.get('archive') else 'eval')

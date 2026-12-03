@@ -5,9 +5,10 @@
 
 ## 录制结束后的结构化标注（M1）
 
-DAgger 录制收尾后的弹窗只要求操作员选择：任务结果、每次接管的中文原因、质量等级；任务失败时还选择没有完成的主要原因。备注可不填。
-不让操作员输入失败编码、任务卡版本、YAML 路径、轮次或场景标签。成功、失败、安全中止、超时、未完成和无效采集会映射为一致的机器字段。
-“填写／修改任务结果与接管原因”可重新打开最近一条录制；保存仍检查 run_id/revision，留下历史并重算 MCAP 校验和。
+DAgger 录制收尾后的弹窗只要求操作员选择每次接管原因和质量等级，备注可不填；不再选择任务结果或整段未完成原因。
+接管原因只有四项：`early → F01_early`、`retry → F02_retry`、`roll → F03_roll`、`other → F04_other`。
+不让操作员输入编码、任务卡版本、YAML 路径、轮次或场景标签。
+“查看／修改最近一次评价”可重新打开最近一条录制；保存仍检查 run_id/revision，留下历史并重算 MCAP 校验和。
 接管编号来自实际写入录制的事件，不手工增加；没有接管时不会显示接管原因。
 弹窗按实际记录动态显示全部接管及总次数，不设两次或其他固定上限；示例截图里的两次只是模拟样本。
 一次接管从策略切换到人工开始，到策略恢复生效结束。期间 A/C 多次开始跟随、保持仍属于同一次接管，
@@ -39,7 +40,7 @@ DAgger 录制收尾后的弹窗只要求操作员选择：任务结果、每次�
 ```
 
 正式任务卡包含实际成功判据、阶段、最长时长、失败编码登记表，供工程人员配置和下游验收。
-`task-card.example.yaml` 仅供编写时参考，不能当作已经确认的任务定义。任务卡的编码说明直接成为中文选项。
+`task-card.example.yaml` 仅供编写时参考，不能当作已经确认的任务定义。新评价统一使用上述四项编码；旧任务卡的其他定义保留，原因表变更会生成新的版本引用。
 任务卡按内容哈希复制到 `_shared/task-cards/<sha256>/configs/task_card.yaml`；episode 的 `assets.task_card_ref` 引用副本。
 
 历史录制没有后台配置时，界面使用内置的常见原因选项，操作员仍可完成评价。
@@ -48,28 +49,29 @@ DAgger 录制收尾后的弹窗只要求操作员选择：任务结果、每次�
 这条兼容路径不用于新的 GUI DAgger 采集；新采集必须具有已确认的轮次和场景，时限与完成条件可留空。
 旧包也不使用今天的批次配置冒充其历史事实。
 
-字段原样遵循 v0.5：
+新评价保留任务结果相关字段，以显式 null 表示未采集该标注；不以执行成败或质量等级推断：
 
 ```json
 {
-  "task_result": "failure",
-  "end_reason": "abort_unrecoverable",
+  "task_result": null,
+  "end_reason": null,
   "dagger": {
     "round": 1,
     "scenario_tag": "ID",
     "operator_id": "op03",
     "task_card_ref": "tomato_harvest@3",
-    "segments": [{"intervention_id": 1, "failure_code": "F01_left_pick_offset"}],
-    "end_failure_code": "F02_left_pick_damage"
+    "segments": [{"intervention_id": 1, "failure_code": "F01_early"}],
+    "end_failure_code": null
   }
 }
 ```
 
-任务结果只能由人确认。执行报错不再自动改写 `task_result`；原始停止原因保存在 `execution_stop_reason` 和 quality.execution。
-success 必须对应 completed，abort_* / timeout 必须对应 failure，invalid 必须对应 unknown。
-任务失败可评 A；运行/录制报错即使人工评 A，也不能绕过训练准入检查。
+新 MCAP DAgger 回合从录制收尾起就将 `task_result`、`end_reason` 保存为 null，评级后 `dagger.end_failure_code` 同样为 null；原始停止原因保存在 `execution_stop_reason` 和 quality.execution。
+质量等级不推导任务结果，D 也不要求另选“无效采集”；运行/录制报错即使人工评 A，也不能绕过训练准入检查。
+历史非空任务结果仍按原一致性规则校验；旧包不会自动清空或改码。重新评价时不猜测旧码对应的新原因，需要人工重新选择。
+RECAP 导出仍要求明确的 success/failure，null 不会被转换为失败标签；人工纠正片段的 BC 导出不凭空补任务结果。
 新录制的 DAgger 完成现场评价后即可开始下一条；旧包不自动迁移，不强行补上结果、轮次或失败原因。
-旧包没有接管索引时可先保存任务结果和评级，逐段原因保留为缺失，补齐前不能通过训练验收。
+旧包没有接管索引时可先保存评级，逐段原因保留为缺失，补齐前不能通过训练验收。
 工程人员只有掌握真实批次信息时才通过原结构化标注接口回填历史包，不将今天的配置套到旧包。
 
 ## 模型来源（M2）

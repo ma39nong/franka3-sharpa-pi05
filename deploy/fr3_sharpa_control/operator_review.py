@@ -1,5 +1,6 @@
-"""Chinese operator choices; engineering metadata never becomes a form field."""
+"""Per-intervention operator choices; task outcomes are intentionally nullable."""
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 
@@ -7,6 +8,7 @@ import yaml
 
 from .dagger_metadata import task_registry, validate_annotation, validate_codes
 
+# Decode historical reviews only; the current form never submits these choices.
 OUTCOMES = {
     'success': ('任务完成', 'success', 'completed'),
     'failure': ('任务失败，无法继续', 'failure', 'abort_unrecoverable'),
@@ -15,17 +17,22 @@ OUTCOMES = {
     'timeout': ('超时停止', 'failure', 'timeout'),
     'invalid': ('无效采集（误触、外部干扰等）', 'unknown', 'invalid'),
 }
-BUILTIN = dict(task_card_ref='sharpa_operator_review@1', max_duration_s=None,
+REASONS = {'F01_early': 'early', 'F02_retry': 'retry',
+           'F03_roll': 'roll', 'F04_other': 'other'}
+BUILTIN = dict(task_card_ref='sharpa_operator_review@2', max_duration_s=None,
     definition_status='review_taxonomy_only',
-    failure_codes={
-        'F01_pick_offset': '抓偏／没对准／空抓',
-        'F02_slip': '滑脱／没抓稳',
-        'F03_no_progress': '停滞／反复动作，没有进展',
-        'F04_safety_risk': '碰撞风险／越界／过载',
-        'F05_damage': '番茄或枝条受损',
-        'F06_drop': '目标掉落／掉出工作区',
-        'F99_other': '其他／原因不确定',
-    })
+    failure_codes=REASONS.copy())
+
+
+def current_task_card(card):
+    """Version new reviews without rewriting an archived card or guessing old codes."""
+    task_registry(card)
+    card = deepcopy(card)
+    if card['failure_codes'] != REASONS:
+        card['failure_codes'] = REASONS.copy()
+        identity = hashlib.sha256(json.dumps(card, sort_keys=True).encode()).hexdigest()
+        card['task_card_ref'] = card['task_card_ref'].split('@', 1)[0] + '@' + identity[:24]
+    return card
 
 
 def capture_context(directory):
@@ -37,7 +44,9 @@ def capture_context(directory):
         run={}
     if run.get('dagger_task_context') is not None:
         from .task_setup import validate_context
-        return validate_context(run['dagger_task_context'])
+        ctx = validate_context(run['dagger_task_context'])
+        ctx['task_card'] = current_task_card(ctx['task_card'])
+        return ctx
     root=Path(run.get('settings',{}).get('repository') or Path(__file__).resolve().parents[2])
     return configured_context(root)
 
@@ -61,7 +70,7 @@ def configured_context(root):
         if not path.is_absolute():path=root/path
         card=yaml.safe_load(path.read_text());task_registry(card)
     return dict(round=config.get('round'),scenario_tag=config.get('scenario_tag'),
-                operator_id=config.get('operator_id',''),task_card=card)
+                operator_id=config.get('operator_id',''),task_card=current_task_card(card))
 
 
 def context(directory, value):
@@ -83,27 +92,24 @@ def context(directory, value):
 
 def choices(directory, value):
     ctx=context(directory,value);card=ctx['task_card'];task_registry(card,require_duration=False)
-    return dict(outcomes=[dict(value=k,label=v[0]) for k,v in OUTCOMES.items()],
-        reasons=[dict(value=k,label=v) for k,v in card['failure_codes'].items()])
+    return dict(reasons=[dict(value=k,label=v) for k,v in REASONS.items()])
 
 
 def outcome(annotation):
     if not annotation:return ''
+    if annotation.get('task_result') is None:return None
     pair=(annotation.get('task_result'),annotation.get('end_reason'))
     return next((key for key,(_,result,end) in OUTCOMES.items() if (result,end)==pair),'unfinished')
 
 
 def prepare(directory, value, identifiers, review):
-    if not isinstance(review,dict) or set(review)!={'outcome','failure_code','segments'}:
-        raise ValueError('请完整选择任务结果和接管原因')
-    if not isinstance(review['outcome'],str) or review['outcome'] not in OUTCOMES:
-        raise ValueError('请选择本次任务结果')
-    ctx=context(directory,value);card=ctx['task_card']
+    if (not isinstance(review,dict) or 'segments' not in review
+            or set(review)-{'outcome','failure_code','segments'}):
+        raise ValueError('请完整选择逐次接管原因')
+    if review.get('outcome') is not None or review.get('failure_code') is not None:
+        raise ValueError('任务结果已取消填写，请刷新页面后重试')
+    ctx=context(directory,value);card=current_task_card(ctx['task_card'])
     codes=task_registry(card,require_duration=False)
-    _,result,end=OUTCOMES[review['outcome']]
-    failure=review['failure_code'] if result=='failure' else None
-    if result=='failure' and (not isinstance(failure,str) or failure not in codes):
-        raise ValueError('请选择本次没有完成的主要原因')
     rows=review['segments']
     if not isinstance(rows,list):raise ValueError('接管原因列表无效')
     actual=[]
@@ -115,9 +121,9 @@ def prepare(directory, value, identifiers, review):
             raise ValueError('请为每次接管选择一个原因')
     if len(actual)!=len(set(actual)) or set(actual)!=set(identifiers or []):
         raise ValueError('请为界面列出的每次接管选择原因，不要遗漏或重复')
-    annotation=dict(task_result=result,end_reason=end,dagger=dict(round=ctx['round'],
+    annotation=dict(task_result=None,end_reason=None,dagger=dict(round=ctx['round'],
         scenario_tag=ctx['scenario_tag'],operator_id=ctx['operator_id'],task_card_ref=card['task_card_ref'],
-        segments=deepcopy(rows) if identifiers is not None else None,end_failure_code=failure))
+        segments=deepcopy(rows) if identifiers is not None else None,end_failure_code=None))
     # Operator review can always be saved. Missing batch/task facts remain
     # explicit nulls and cannot pass the strict training export gates.
     complete=True

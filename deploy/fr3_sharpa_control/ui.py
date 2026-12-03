@@ -147,8 +147,6 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 <h2 id="qualityTitle">本次采集评价</h2>
 <p id="qualityEpisode" class="notice"></p><p id="qualityResult"></p>
 <fieldset id="annotationFields"><legend>这次采集的情况</legend>
-<label>任务结果<select id="annotationResult" onchange="reviewOutcomeChanged()"><option value="">请选择</option></select></label>
-<label id="annotationFailureLabel" hidden>本次没有完成的主要原因<select id="annotationFailure"><option value="">请选择</option></select></label>
 <div id="annotationInterventions"></div><p id="annotationHint" class="muted"></p>
 </fieldset>
 <label>备注（可不填）<textarea id="annotationNote" rows="2" maxlength="2000" placeholder="有需要补充的情况再写"></textarea></label>
@@ -522,7 +520,7 @@ function showQualityDialog(row,output=qualityOutput){
  $('qualityEpisode').textContent=row.archive?.episode||row.relative;
  const failed=row.execution.outcome==='FAILED'||row.recording_status!=='COMPLETE';
  $('qualityResult').textContent=failed?'本次采集异常退出，建议选择 C · 报错。 '+(row.execution.reason||row.recording_error||''):
-  '录制已收尾，请按实际情况选择。任务结果与数据质量分开评价。';
+  '录制已收尾，请选择逐次接管原因和数据质量。';
  $('qualityDialogError').textContent='';
  renderDaggerAnnotation(row);
  for(const g of ['A','B','C','D'])$('grade'+g).disabled=false;
@@ -535,24 +533,17 @@ function reviewSelect(select,choices,value=''){
  for(const choice of choices||[]){const option=document.createElement('option');option.value=choice.value;option.textContent=choice.label;select.append(option)}
  select.value=value;
 }
-function reviewOutcomeChanged(){
- const needsReason=['failure','safety','timeout'].includes($('annotationResult').value);
- $('annotationFailureLabel').hidden=!needsReason;$('annotationFailure').disabled=!needsReason;
-}
 function renderDaggerAnnotation(row){
  const a=row.annotation||{},d=a.dagger||{},options=row.review_choices||{};
- reviewSelect($('annotationResult'),options.outcomes,row.review_outcome||'');
- reviewSelect($('annotationFailure'),options.reasons,d.end_failure_code||'');
  $('annotationNote').value=row.note||'';
  const ids=row.intervention_ids,box=$('annotationInterventions');box.replaceChildren();
  $('annotationFields').hidden=!row.archive;$('annotationFields').disabled=!row.archive;
- $('annotationHint').textContent=Array.isArray(ids)?(ids.length?'本次共接管 '+ids.length+' 次，已按实际记录全部列出，不设次数上限。每次选一个原因，原因可以相同。':'本次没有人工接管，只需选择任务结果和质量等级。'):'这条历史录制缺少接管记录，可以先保存任务结果和质量评价。';
+ $('annotationHint').textContent=Array.isArray(ids)?(ids.length?'本次共接管 '+ids.length+' 次，已按实际记录全部列出，不设次数上限。每次选一个原因，原因可以相同。':'本次没有人工接管，只需选择质量等级。'):'这条历史录制缺少接管记录，可以先保存质量评价。';
  for(const id of ids||[]){const label=document.createElement('label'),select=document.createElement('select');label.textContent='第 '+id+' 次接管的原因';select.dataset.interventionId=String(id);reviewSelect(select,options.reasons,(d.segments||[]).find(x=>x.intervention_id===id)?.failure_code||'');label.append(select);box.append(label)}
- reviewOutcomeChanged();
 }
 function daggerAnnotationValue(){
  if($('annotationFields').disabled)return undefined;
- return {outcome:$('annotationResult').value,failure_code:$('annotationFailure').disabled?null:$('annotationFailure').value||null,
+ return {outcome:null,failure_code:null,
  segments:Array.from($('annotationInterventions').querySelectorAll('select')).map(i=>({intervention_id:Number(i.dataset.interventionId),failure_code:i.value}))};
 }
 function renderRecordingQuality(){
@@ -562,7 +553,7 @@ function renderRecordingQuality(){
   r.storage_release?'本机已清理记录保留日志、诊断及历史凭据。':(r.archive_directory||r.directory),
   r.archive_pending?'等待后台导出完成后归档到 '+r.grade+'/':'',
   '执行：'+r.execution.outcome+' · 录制：'+r.recording_status+' · 评级：'+(r.grade?r.grade+' '+r.label:'待评价'),
-  r.annotation?'任务结果：'+(r.review_choices?.outcomes.find(x=>x.value===r.review_outcome)?.label||'已保存'):'任务结果与接管原因：尚未评价',
+  r.annotation?'接管原因：已保存':'接管原因：尚未评价',
   r.note?'已保存批注：'+r.note:'',
   r.execution.reason||'',r.recording_error||'',r.archive_error?'归档失败，原数据保留：'+r.archive_error:'',...r.warnings
  ].filter(Boolean).join(String.fromCharCode(10)):'暂无已收尾的录制。';

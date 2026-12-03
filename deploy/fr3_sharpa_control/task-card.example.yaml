@@ -1,13 +1,12 @@
 # Example only. Confirm real success criteria, duration and recovery procedures
 # with the operator before collecting; this is not an approved task definition.
-task_card_ref: tomato_harvest_example@1
+task_card_ref: tomato_harvest_example@2
 max_duration_s: 120
 success_criteria: "示例：目标番茄完整摘下并放入指定容器，其他番茄与枝条完好。需按实际任务修订。"
 stages: [pick, harvest, place]
-target_problems: [left_pick_offset, left_pick_damage, safety_risk, no_progress]
+target_problems: [early, retry, roll, other]
 failure_codes:
-  F01_left_pick_offset: "可恢复：左手抓偏；纠正目标姿态后交还策略"
-  F02_left_pick_damage: "不可恢复：目标番茄受损；停止本次尝试"
-  F03_safety_risk: "安全风险；先解除风险，再判断能否继续"
-  F04_no_progress: "停滞或抖动；按任务说明推进后交还"
-  F99_other: "原因未能确定；保留原始数据并写批注"
+  F01_early: early
+  F02_retry: retry
+  F03_roll: roll
+  F04_other: other

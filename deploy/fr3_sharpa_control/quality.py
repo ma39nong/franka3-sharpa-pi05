@@ -373,8 +373,8 @@ def rate(output, relative, *, run_id, grade, note="", expected_revision, annotat
             store_task_card(directory,value,card)
             value['task_card_source_path']=str(card_path)
         if value.get('annotation_required') and not value.get('annotation'):
-            raise ValueError('本轮 DAgger 须填写任务结果与逐次接管原因后再分类')
-        if grade=='D' and value.get('annotation') and (value['annotation']['task_result']!='unknown' or value['annotation']['end_reason']!='invalid'):
+            raise ValueError('本轮 DAgger 须填写逐次接管原因后再分类')
+        if grade=='D' and value.get('annotation') and value['annotation']['task_result'] is not None and (value['annotation']['task_result']!='unknown' or value['annotation']['end_reason']!='invalid'):
             raise ValueError('D 只用于无效录制，请先选择“无效采集”；任务失败仍可按实际录制质量评 A、B 或 C')
         event = {"grade": grade, "label": GRADES[grade], "note": note.strip(),
                  "revision": value["revision"] + 1, "rated_unix_ns": time.time_ns()}

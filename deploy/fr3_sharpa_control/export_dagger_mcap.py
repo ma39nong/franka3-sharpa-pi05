@@ -94,7 +94,7 @@ def write_package(episode, output, task_card, *, purpose, cameras, follow_trim_s
         if not format_report or format_report.get('status')!='PASSED' or format_report.get('episode_uid')!=info['episode_uid'] or format_report.get('manifest_sha256')!=digest(episode/'manifest.json'):
             raise ValueError('RGB training export requires current episode-bound check_mcap format report')
     if info['source_type'] in ('eval','deployment'):raise ValueError('Evaluation data is excluded to prevent training leakage')
-    if purpose=='recap' and info['task_result']=='unknown':raise ValueError('RECAP requires a known episode result')
+    if purpose=='recap' and info['task_result'] not in ('success','failure'):raise ValueError('RECAP requires a known episode result')
     if (purpose=='bc' and not info.get('dagger',{}).get('segments') and
             info['source_type']!='initial_demo' and not (latest_round is not None and
             info.get('dagger',{}).get('round')==latest_round and info['task_result']=='success')):
