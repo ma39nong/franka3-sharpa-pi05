@@ -202,8 +202,8 @@ class DeploymentSettings:
     dagger_success_criteria: str | None = ""
 
     def plan(self, *, cache=None, machine_root=None):
-        if self.dagger_hand_control not in ('absolute', 'relative'):
-            raise ValueError('DAgger手部跟随模式仅支持absolute或relative')
+        if self.dagger_hand_control not in ('absolute', 'relative', 'left-relative', 'right-relative'):
+            raise ValueError('DAgger手部跟随模式仅支持absolute、relative、left-relative或right-relative')
         if any(type(value) is not bool for value in (self.dagger_head_depth, self.dagger_wrist_depth, self.dagger_tactile)):
             raise ValueError("深度/触觉录制开关必须为布尔值")
         if type(self.dagger) is not bool or (self.dagger and not self.record):
@@ -385,7 +385,7 @@ def plan_environment(plan):
     env['SHARPA_RECORD_TACTILE'] = '1' if plan['settings'].get('dagger') and plan['settings'].get('dagger_tactile', False) else '0'
     env['SHARPA_DAGGER_ENABLED'] = '1' if plan['settings'].get('dagger') else '0'
     hand_control = plan['settings'].get('dagger_hand_control', 'absolute')
-    if hand_control not in ('absolute', 'relative'):
+    if hand_control not in ('absolute', 'relative', 'left-relative', 'right-relative'):
         raise ValueError('Invalid DAgger hand control mode')
     env['SHARPA_DAGGER_HAND_CONTROL'] = hand_control if plan['settings'].get('dagger') else 'absolute'
     env['SHARPA_RECORD_FORMAT'] = (plan['settings'].get('dagger_recording_format', 'rosbag')

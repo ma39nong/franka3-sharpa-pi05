@@ -99,7 +99,7 @@ def probe(mode, port):
 
 class DeploymentController:
     def __init__(self, root, *, dagger_hand_control='absolute'):
-        if dagger_hand_control not in ('absolute', 'relative'):
+        if dagger_hand_control not in ('absolute', 'relative', 'left-relative', 'right-relative'):
             raise ValueError('Invalid DAgger hand control mode')
         self.dagger_hand_control = dagger_hand_control
         self.root = Path(root).resolve()

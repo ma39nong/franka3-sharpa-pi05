@@ -27,7 +27,7 @@ cp deploy/fr3_sharpa_control/mcap-profile.example.yaml .deployment/mcap-recordin
 
 ## 异常与界限
 
-队列溢出、编码错误、设备消息停滞、倒退时间戳、写盘失败会终止录制并触发现有执行清理。保持 partial/failed 证据，不生成虚假 complete。单文件接近 10 GB 时停止（按十进制容量计算，预留 16 MB 收尾空间）；不支持超长分片、断连续录、中断抢救。人工正常停止仍视为正常结束；评级不等于训练任务成功，也不等于数据通过认证。
+队列溢出、编码错误、设备消息停滞、倒退时间戳、写盘失败会终止录制并触发现有执行清理。保持 partial/failed 证据，不生成虚假 complete。单文件接近 20 GB 时停止（按十进制容量计算，预留 16 MB 收尾空间）；不支持超长分片、断连续录、中断抢救。人工正常停止仍视为正常结束；评级不等于训练任务成功，也不等于数据通过认证。
 
 软件下发目标来自 `/openpi/executed_joint_targets`，不代表硬件已执行。机械臂来源指令从自定义输入适配为标准 JointState。DAgger 高频所有权以标准 Int8MultiArray 保存，新回合的阶段与介入上下文仅在变化时写入 MCAP `/recording/control_context`（历史回合可在 events.jsonl），低频事件通过标准 String 保存；不将目标伪装为实测值。
 

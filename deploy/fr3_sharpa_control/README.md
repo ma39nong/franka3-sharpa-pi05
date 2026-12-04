@@ -8,13 +8,23 @@
 bash deploy/fr3_sharpa_control/ui.sh --port 8767
 ```
 
-需要手部增量跟随时，在本次启动命令后增加 `--relative`：
+需要左手增量、右手绝对跟随时，在本次启动命令后增加 `--left-relative`：
 
 ```bash
-bash deploy/fr3_sharpa_control/ui.sh --port 8767 --relative
+bash deploy/fr3_sharpa_control/ui.sh --port 8767 --left-relative
 ```
 
-模式只影响 DAgger 人工跟随期间的左右 Sharpa 手，GUI 显示当前模式；不影响 GELLO 臂映射或策略控制。
+右手沿用原来的绝对位置目标衔接和平滑跟随，不记录增量锚点；左手保持原来的锚点增量算法。
+两个参数独立控制对应侧：`--left-relative` 只启用左手增量，`--right-relative` 只启用右手增量；某侧未指定参数就保持绝对跟随。
+如需双手均采用增量跟随，同时写两个参数：
+
+```bash
+bash deploy/fr3_sharpa_control/ui.sh --port 8767 --left-relative --right-relative
+```
+
+旧参数 `--relative` 继续作为同时启用左右手增量的兼容写法。
+
+模式只影响 DAgger 人工跟随期间所选的 Sharpa 手，GUI 显示左右手的模式；不影响 GELLO 臂映射或策略控制。
 模式由本次启动命令确定，不随界面偏好恢复，不在运行中切换；不带选项启动始终为绝对模式。
 
 增量模式中，Space 接管后仍主动保持。点击左／右侧开始跟随或踩 A／C 时，分别记录该侧最新有效 MANUS 22 关节重定向目标，以及最近成功下发的机器人手目标。
@@ -24,7 +34,7 @@ bash deploy/fr3_sharpa_control/ui.sh --port 8767 --relative
 
 再次停止某侧跟随时，保持最近下发目标并清除该侧手部锚点；下一次开始重新记录，另一侧不受影响。
 恢复策略、输入失联／会话变化和结束执行后，旧锚点失效。输入恢复后仍需显式开始跟随。
-配置核对及录制摘要保存 `dagger_hand_control: absolute | relative`；每次 `human_follow` 事件记录模式，增量模式额外记录该侧两组锚点。
+配置核对及录制摘要保存 `dagger_hand_control: absolute | relative | left-relative | right-relative`；每次 `human_follow` 事件记录该侧实际模式，增量模式额外记录该侧两组锚点。
 动作话题仍保存实际下发的绝对关节目标，MCAP／rosbag 动作契约不变。历史配置缺少模式字段时按绝对模式解释。
 
 ## 工作机本地空间管理：设置一次，自动清理无效启动

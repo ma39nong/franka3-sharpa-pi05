@@ -41,10 +41,10 @@ def vector(value, size=58):
 class DaggerAuthority:
     def __init__(self, initial, *, run_id, emit, clock=time.monotonic, validate_follow=None,
                  hand_control='absolute', hand_limits=None):
-        if hand_control not in ('absolute', 'relative'):
+        if hand_control not in ('absolute', 'relative', 'left-relative', 'right-relative'):
             raise ValueError('Invalid DAgger hand control mode')
         self.hand_control = hand_control
-        if hand_control == 'relative':
+        if hand_control != 'absolute':
             from .sdk_direct import _hand_bounds_float32
             limits = np.asarray(hand_limits, dtype=np.float64)
             if (limits.shape != (22, 2) or not np.isfinite(limits).all()
@@ -110,7 +110,7 @@ class DaggerAuthority:
     def hand_target(self, side, source, *, starting=False):
         """Map glove deltas from fixed per-follow anchors, never integrate feedback."""
         hand = vector(source['hand'], 22)
-        if self.hand_control == 'absolute':
+        if self.hand_control_for_side(side) == 'absolute':
             return hand
         if np.any(hand < self.input_lower) or np.any(hand > self.input_upper):
             from .sdk_direct import validate_hand_command
@@ -125,6 +125,11 @@ class DaggerAuthority:
         target = (state['hand_anchor'].astype(np.float64)
                   + hand.astype(np.float64) - state['hand_input_anchor'].astype(np.float64))
         return np.clip(target, self.hand_lower, self.hand_upper).astype(np.float32)
+
+    def hand_control_for_side(self, side):
+        if self.hand_control in ('left-relative', 'right-relative'):
+            return 'relative' if self.hand_control == side + '-relative' else 'absolute'
+        return self.hand_control
 
     def _human_mode(self):
         following = [side for side in SIDES if self.sides[side]['following']]
@@ -203,14 +208,15 @@ class DaggerAuthority:
                 self.validate_follow(side, source, vector(measured))
             state.update(anchor=vector(measured)[arm], input_anchor=vector(source['arm'], 7),
                          input_session=source['session'], following=True, hold_confirmed=False)
-            if self.hand_control == 'relative':
+            hand_control = self.hand_control_for_side(side)
+            if hand_control == 'relative':
                 state.update(hand_anchor=self.last[hand].copy(),
                              hand_input_anchor=vector(source['hand'], 22))
             self._human_mode()
             self.source_lost_at = None
             self.lost_sides.clear()
-            details = dict(hand_control=self.hand_control)
-            if self.hand_control == 'relative':
+            details = dict(hand_control=hand_control)
+            if hand_control == 'relative':
                 details.update(hand_robot_anchor=state['hand_anchor'].tolist(),
                                hand_input_anchor=state['hand_input_anchor'].tolist(),
                                hand_anchor_basis='software_dispatched_target')

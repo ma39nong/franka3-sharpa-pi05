@@ -474,7 +474,7 @@ function renderModelStop(s){
  button.title=s.execution_running?'请先停止执行并等待硬件清理完成，再停止推理':!s.model_owned&&!s.model_loading?'当前界面未管理此推理进程；请点击启动推理重新核对原 GUI 服务，或在原终端停止':'停止推理服务';
 }
 async function refresh(){try{let s=await api('status');busy=s.running;
-$('daggerHandControl').textContent='手部跟随：'+(s.dagger_hand_control==='relative'?'增量':'绝对');
+$('daggerHandControl').textContent='手部跟随：'+(s.dagger_hand_control==='left-relative'?'左手增量／右手绝对':s.dagger_hand_control==='right-relative'?'左手绝对／右手增量':s.dagger_hand_control==='relative'?'双手增量':'双手绝对');
 executionActive=s.execution_running;
 homeRunning=!!s.home?.running;
 renderDagger(s.dagger);
@@ -886,12 +886,20 @@ def server_for(root, *, port=8766, dagger_hand_control='absolute'):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument('--left-relative', action='store_true',
+                        help='Use anchored relative following for the left hand (default: absolute)')
+    parser.add_argument('--right-relative', action='store_true',
+                        help='Use anchored relative following for the right hand (default: absolute)')
     parser.add_argument('--relative', action='store_true',
-                        help='Use anchored relative hand following during DAgger (default: absolute)')
+                        help='Compatibility alias for --left-relative --right-relative')
     args = parser.parse_args()
+    left_relative = args.left_relative or args.relative
+    right_relative = args.right_relative or args.relative
+    hand_control = ('relative' if left_relative and right_relative else
+                    'left-relative' if left_relative else 'right-relative' if right_relative else 'absolute')
     root = Path(__file__).resolve().parents[2]
     server = server_for(root, port=args.port,
-                        dagger_hand_control='relative' if args.relative else 'absolute')
+                        dagger_hand_control=hand_control)
     closing = threading.Event()
     def shutdown(*_):
         if closing.is_set():
