@@ -47,6 +47,9 @@ def export(directory):
     directory = Path(directory)
     raw = directory/'dagger'
     events = list(rows(raw/'events.jsonl'))
+    from .intervention_review import discarded_ids, effective_frame
+    reviews = [event['review'] for event in events if event.get('event') == 'intervention_review']
+    discarded = discarded_ids(reviews)
     admission = {}
     for event in events:
         if event.get('event') == 'gateway_status':
@@ -62,6 +65,7 @@ def export(directory):
         writer = csv.DictWriter(stream,fieldnames=fields)
         writer.writeheader()
         for index, frame in enumerate(rows(raw/'frames.jsonl')):
+            frame = effective_frame(frame, discarded)
             if frame['frame_index'] != index or len(frame['action_owner']) != 4:
                 raise ValueError('DAgger frame index/ownership discontinuity')
             stamp = frame['source_timestamp_ns']
@@ -89,6 +93,8 @@ def export(directory):
     for event in events:
         if event.get('event') not in ('human_start','human_end'):
             continue
+        if event['intervention_id'] in discarded:
+            continue
         identifier = str(event['intervention_id'])
         interval = intervals.setdefault(identifier,dict(intervention_id=event['intervention_id']))
         side = 'start' if event['event']=='human_start' else 'end'
@@ -105,6 +111,7 @@ def export(directory):
     write_json(raw/'interventions.json',list(intervals.values()))
     report = dict(schema='sharpa.dagger.labels.v1',status='COMPLETE',frames=len(stamps),
         interventions=len(intervals),raw_log_finalized=any(e.get('event')=='run_end' for e in events),
+        intervention_reviews=reviews,discarded_interventions=sorted(discarded),
         action_basis='software_dispatched_target',training_validation='UNVERIFIED',
         supervision='human-only; match gateway sequence for arms; mask horizon boundaries',
         model_manifest=str(directory/'dagger_manifest.json'))

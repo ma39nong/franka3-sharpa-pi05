@@ -77,6 +77,8 @@ class DaggerAuthority:
         self.sequence = -1
         self.frame_index = -1
         self.pending_intervention_end = False
+        self.pending_reviews = []
+        self.intervention_reviews = []
         self.recorded_intervention = False
         self.last_frame = None
         self.input_ready = False
@@ -87,6 +89,9 @@ class DaggerAuthority:
         with self.lock:
             return dict(run_id=self.run_id, mode=self.mode, generation=self.generation,
                         hand_control=self.hand_control,
+                        pending_review=self.pending_reviews[-1] if self.pending_reviews else None,
+                        pending_reviews=list(self.pending_reviews),
+                        intervention_reviews=[dict(r) for r in self.intervention_reviews],
                         intervention_id=self.intervention_id if self.intervening else None,
                         hold_confirmed=self.mode == 'HOLD', sequence=self.sequence, frame_index=self.frame_index,
                         stage=self.stage, prompt=self.prompt, reason=self.reason,
@@ -155,11 +160,11 @@ class DaggerAuthority:
             raise ValueError('Missing input session')
         return human
 
-    def command(self, command, request_id, expected_generation, *, measured, human, now=None, **unused):
+    def command(self, command, request_id, expected_generation, *, measured, human, now=None, review=None, **unused):
         now = self.clock() if now is None else now
         if not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
             raise ValueError('request_id required')
-        fingerprint = hashlib.sha256(json.dumps([command, expected_generation]).encode()).hexdigest()
+        fingerprint = hashlib.sha256(json.dumps([command, expected_generation, review], sort_keys=True).encode()).hexdigest()
         if request_id in self.seen:
             if self.seen[request_id] != fingerprint:
                 raise ValueError('request_id reused for different command')
@@ -169,6 +174,14 @@ class DaggerAuthority:
         if command == 'takeover':
             if self.mode not in ('POLICY', 'RESUMING'):
                 raise ValueError('Takeover requires policy execution')
+            if self.intervening:
+                # A new takeover may preempt restoration before a policy frame.
+                # Close the old interval before allocating the next independent ID.
+                if not self.pending_intervention_end:
+                    self.event('human_end', intervention_id=self.intervention_id,
+                               reason='policy restoration preempted', sides=list(SIDES))
+                self.intervening = False
+                self.pending_intervention_end = False
             self.invalidate('operator takeover')
             if not self.intervening:
                 self.intervention_id += 1
@@ -224,10 +237,21 @@ class DaggerAuthority:
         elif command == 'resume':
             if self.mode != 'HOLD':
                 raise ValueError('Hold and confirm stability before resuming policy')
+            if self.intervention_id not in self.pending_reviews and not any(
+                    row['intervention_id'] == self.intervention_id for row in self.intervention_reviews):
+                self.pending_reviews.append(self.intervention_id)
             self.invalidate('explicit resume; fresh observation required')
             self.mode = 'RESUMING'
             self.source_lost_at = None
             self.event('resume_requested')
+        elif command == 'review_intervention':
+            from .intervention_review import validate_review
+            row = validate_review(review)
+            if row['intervention_id'] not in self.pending_reviews:
+                raise ValueError('待评价的接管编号已变化，请刷新后重试')
+            self.intervention_reviews.append(row)
+            self.pending_reviews.remove(row['intervention_id'])
+            self.event('intervention_review', review=row)
         else:
             raise ValueError('Unknown DAgger command')
         self.seen[request_id] = fingerprint

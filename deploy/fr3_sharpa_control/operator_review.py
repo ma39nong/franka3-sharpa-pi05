@@ -17,8 +17,7 @@ OUTCOMES = {
     'timeout': ('超时停止', 'failure', 'timeout'),
     'invalid': ('无效采集（误触、外部干扰等）', 'unknown', 'invalid'),
 }
-REASONS = {'F01_early': 'early', 'F02_retry': 'retry',
-           'F03_roll': 'roll', 'F04_other': 'other'}
+from deploy.fr3_sharpa_runtime.intervention_review import REASONS
 BUILTIN = dict(task_card_ref='sharpa_operator_review@2', max_duration_s=None,
     definition_status='review_taxonomy_only',
     failure_codes=REASONS.copy())

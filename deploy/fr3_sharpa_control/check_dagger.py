@@ -104,6 +104,29 @@ def control_records(episode):
 
 
 def pair_interventions(events, *, interrupted):
+    from deploy.fr3_sharpa_runtime.intervention_review import validate_review
+    reviews = [validate_review(event['review']) for _,event in events
+               if event.get('event_type',event.get('event')) == 'intervention_review']
+    discarded = {r['intervention_id'] for r in reviews if r['discard']}
+    discarded_starts = {event.get('control_intervention_id') for _,event in events
+                        if event.get('event_type',event.get('event')) == 'discarded_human_start'}
+    if discarded or discarded_starts:
+        if discarded != discarded_starts:
+            raise ValueError('丢弃的接管标注缺少对应的明确操作员决策或原始开始记录')
+        original = []
+        for stamp,event in events:
+            kind = event.get('event_type',event.get('event'))
+            if kind in ('discarded_human_start','discarded_human_end'):
+                kind = kind.removeprefix('discarded_')
+                event = {**event, 'event_type':kind, 'event':kind,
+                         'intervention_id':event.get('control_intervention_id')}
+            if kind in ('human_start','human_end'):
+                original.append((stamp,event))
+        # Retain strict contiguous IDs/pairing for the actual control history.
+        # Effective IDs may have holes only where an explicit discard proves it.
+        identifiers, intervals = pair_interventions(original, interrupted=interrupted)
+        return ([i for i in identifiers if i not in discarded],
+                [row for row in intervals if row['intervention_id'] not in discarded])
     starts, intervals, active = [], [], None
     for stamp, event in events:
         kind = event.get('event_type', event.get('event'))

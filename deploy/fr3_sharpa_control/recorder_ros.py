@@ -121,8 +121,8 @@ class BagCapture:
                 self.writer.write(topic, serialized, rx_ros_ns)
                 self.counts[topic] += 1
                 if topic == '/dagger/events':
-                    from .dagger_metadata import intervention_ids
-                    self.report['intervention_ids'].extend(intervention_ids([json.loads(message.data)]))
+                    from deploy.fr3_sharpa_runtime.intervention_review import record_event
+                    record_event(self.report, json.loads(message.data))
             except Exception as error:
                 self._fail(error)
 
@@ -219,6 +219,11 @@ class BagCapture:
                 if hasattr(writer, "close"):
                     writer.close()
                 del writer
+                try:
+                    from .intervention_labels import apply_rosbag_reviews
+                    apply_rosbag_reviews(self.directory / 'rosbag', self.report)
+                except Exception as error:
+                    self._fail(error)
             if not self.error:
                 self.report["status"] = ("INCOMPLETE" if any(not self.counts[name] for name in TOPICS) else "COMPLETE") if self.report["started_unix_ns"] else "NOT_STARTED"
             self.report.update(ended_unix_ns=time.time_ns(), ended_monotonic_ns=time.monotonic_ns())

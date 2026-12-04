@@ -277,12 +277,14 @@ class DeploymentController:
         if values.get('run_id') != self.dagger_run_id:
             raise ValueError('DAgger采集身份已变化，请刷新后再操作')
         # Revokes pending Agent intent without stopping its observation process.
-        self.agent.set_mode('manual')
+        if values.get('command') != 'review_intervention':
+            self.agent.set_mode('manual')
         from deploy.fr3_sharpa_runtime.dagger_io import rpc as dagger_rpc
         try:
             result = dagger_rpc(self.dagger_endpoint, self.dagger_run_id,
                 command=values['command'], request_id=values['request_id'],
-                expected_generation=values['expected_generation'])
+                expected_generation=values['expected_generation'],
+                **({'review': values.get('review')} if values['command'] == 'review_intervention' else {}))
         except (OSError, EOFError, json.JSONDecodeError) as error:
             raise RuntimeError(self.dagger_connection_error(error)) from error
         self.dagger_last = result

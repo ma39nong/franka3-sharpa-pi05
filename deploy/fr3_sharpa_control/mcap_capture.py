@@ -407,12 +407,8 @@ class Capture:
                    None if self.serialize is not None else native(msg));stamp=rx
             if topic=='/recording/events':
                 event=json.loads(value['data'])
-                if event['event_type']=='human_start':
-                    from .dagger_metadata import intervention_ids
-                    identifiers=self.report['intervention_ids']
-                    identifiers.extend(intervention_ids([event]))
-                    if len(set(identifiers))!=len(identifiers):
-                        raise ValueError('Duplicate human_start intervention_id')
+                from deploy.fr3_sharpa_runtime.intervention_review import record_event
+                record_event(self.report,event)
         elif kind=='tf2_msgs/msg/TFMessage':
             stamp=rx
             if topic=='/tf_static' and self.profile.get('static_extrinsics'):
@@ -465,6 +461,9 @@ class Capture:
                 camera_failure=self.camera_quality.check(time.monotonic(),final=True)
                 if not self.error and camera_failure:
                     self.error='MCAP camera quality failed: '+json.dumps(camera_failure)
+                self.writer.identity.update({key:self.report[key] for key in
+                    ('intervention_reviews','control_intervention_ids') if key in self.report})
+                self.writer.intervention_report = self.report
                 self.writer.close(self.error)
                 self.report['status']='FAILED' if self.error else 'COMPLETE'
             except Exception as error:

@@ -112,6 +112,8 @@ def save_quality(directory, value):
         if episode_path.exists():
             episode=json.loads(episode_path.read_text())
             episode['quality']=value
+            if 'intervention_reviews' in value:
+                episode['intervention_reviews']=value['intervention_reviews']
             if value.get('annotation'):
                 episode.update(value['annotation'])
                 episode['annotation_status']=value.get('annotation_status','COMPLETE')
@@ -274,6 +276,8 @@ def summary(directory):
             "storage_release":release,
             "review_choices":review_choices,"review_outcome":outcome(value.get('annotation')),
             "intervention_ids": recording.get('intervention_ids'),
+            "intervention_reviews": recording.get('intervention_reviews', []),
+            "control_intervention_ids": recording.get('control_intervention_ids', recording.get('intervention_ids')),
             "archive_directory": str(archive_directory) if storage else None,
             "archive_pending": archive_pending, "recording_status": bag_status,
             "recording_error": recording.get("error"), "counts": recording.get("counts", {}),
@@ -341,14 +345,30 @@ def rate(output, relative, *, run_id, grade, note="", expected_revision, annotat
         value = read(directory)
         if value["run_id"] != run_id or value["revision"] != expected_revision:
             raise ValueError("录制或评级版本已变化，请刷新后再保存")
-        if not summary(directory)["can_rate"]:
+        evidence = summary(directory)
+        if not evidence["can_rate"]:
             raise ValueError("录制尚未收尾或没有录制数据，暂不能评级")
         if annotation is not None and review is not None:
             raise ValueError('不能同时提交两套评价内容')
         if review is not None:
             from .operator_review import prepare
-            identifiers=summary(directory)['intervention_ids']
+            identifiers=evidence['intervention_ids']
+            saved = [dict(intervention_id=r['intervention_id'], failure_code=r['failure_code'])
+                     for r in evidence['intervention_reviews'] if not r['discard']]
+            # Latest final edits override the original live answers. Keep the
+            # latter unchanged as audit evidence, not as an immutable choice.
+            defaults = {r['intervention_id']:r for r in saved}
+            for row in (value.get('annotation') or {}).get('dagger', {}).get('segments') or []:
+                if row['intervention_id'] in (identifiers or []):
+                    defaults[row['intervention_id']] = row
+            if isinstance(review, dict) and isinstance(review.get('segments'), list):
+                review = {**review, 'segments': list(review['segments'])}
+                for row in defaults.values():
+                    submitted = [r for r in review['segments'] if isinstance(r, dict) and r.get('intervention_id') == row['intervention_id']]
+                    if not submitted:
+                        review['segments'].append(row)
             prepared,card,complete=prepare(directory,value,identifiers,review)
+            value['intervention_reviews']=evidence['intervention_reviews']
             value['annotation']=prepared
             value['annotation_status']='COMPLETE' if complete else 'NEEDS_TASK_SETUP'
             value['operator_review']=review

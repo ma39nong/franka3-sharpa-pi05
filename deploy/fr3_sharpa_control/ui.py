@@ -32,7 +32,8 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 @media(max-width:600px){.agent-controls{grid-template-columns:repeat(2,minmax(0,1fr))}.agent-controls>.actions{grid-column:1/-1}}
 .logs .card{padding:14px;display:flex;flex-direction:column}.logs h2{font-size:15px;margin-bottom:10px}.logs pre{height:clamp(180px,21vh,270px);max-height:none;background:#132b38;color:#d5e5ed;padding:12px;border-radius:6px;margin:0;overflow:auto}.logs .is-active{border-color:#7bb5b0;box-shadow:0 0 0 1px #7bb5b0}
 .page-note{margin:0;color:#62778a;font-size:12px}#directory{overflow-wrap:anywhere}#recordStatus{margin-top:6px}
-#qualityDialog{width:660px}#qualityDialog::backdrop{background:rgb(19 43 56 / 40%)}#qualityDialog .grade-buttons button{flex:1;min-height:52px}dialog{border:0;border-radius:10px;width:760px;max-width:95vw}#entries{height:350px;overflow:auto}#entries button{display:block;background:white;text-align:left;width:100%;border-bottom:1px solid #e5edf1}details{margin:11px 0}summary{cursor:pointer;font-weight:600}.preview{min-height:60px}
+#interventionActions{align-items:center}#interventionActions .stop{margin-left:24px}
+#qualityDialog{width:660px}#qualityDialog::backdrop,#interventionDialog::backdrop{background:rgb(19 43 56 / 40%)}#qualityDialog .grade-buttons button{flex:1;min-height:52px}#interventionDialog .grade-buttons button{flex:1;min-height:44px}dialog{border:0;border-radius:10px;width:760px;max-width:95vw}#entries{height:350px;overflow:auto}#entries button{display:block;background:white;text-align:left;width:100%;border-bottom:1px solid #e5edf1}details{margin:11px 0}summary{cursor:pointer;font-weight:600}.preview{min-height:60px}
 @media(max-width:1100px){.dashboard-row{grid-template-columns:1fr}.logs pre{height:220px}header{padding:6px 18px}main{padding:14px}}
 @media(max-width:520px){.brand-logo{height:60px;width:220px}.card{padding:14px}.row{flex-wrap:wrap}.row>*{flex-basis:42%}}
 .dagger-controls{--dagger-column:calc((100% - 24px)/3);display:grid;grid-template-columns:repeat(2,var(--dagger-column)) calc(var(--dagger-column)/2);gap:12px;position:relative}.dagger-controls::after{content:"";position:absolute;left:calc(2*var(--dagger-column) + 24px);top:0;bottom:0;border-left:1px solid #b9c8d2;pointer-events:none}.dagger-controls button{width:100%;height:32px;white-space:normal;display:flex;align-items:center;justify-content:center;text-align:center;padding:4px}#daggerTakeover{grid-column:1 / span 2;grid-row:1}#daggerResume{grid-column:3;grid-row:1;transform:translateX(12px)}#daggerFollow{grid-column:1;grid-row:2}#daggerFollowRight{grid-column:2;grid-row:2}.task-stages{display:flex;gap:8px;flex-wrap:wrap}.task-stages .active{background:#087b75;color:white}.task-stages .pending{outline:2px solid #d69e36}.task-stages .passed{border-bottom:3px solid #7bb5b0}.task-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:6px}.task-layout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:16px}.task-layout>[hidden]{display:none}@media(max-width:1100px){.task-layout{grid-template-columns:minmax(0,1fr)}}#taskError{color:#b7352f}#dagger-panel{grid-column:2}@media(max-width:1100px){#dagger-panel{grid-column:1}}#qualityEvidence{white-space:pre-line;overflow-wrap:anywhere}.grade-buttons{margin-top:10px}.grade-buttons button[aria-pressed=true]{outline:2px solid #087b75}</style><header><div class="brand"><span class="brand-logo" role="img" aria-label="厘清智能"></span></div><span id="phase" class="badge">空闲</span></header>
@@ -144,6 +145,22 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 </section>
 <p class="page-note">打开页面不会连接设备；普通部署关闭页面不等于停止执行；任务心跳由本机控制服务维持，关闭页面不会停止任务。请优先使用停止按钮。完整日志保存在归档目录。</p>
 </main>
+<dialog id="interventionDialog" aria-labelledby="interventionTitle">
+<h2 id="interventionTitle">本次接管的原因</h2>
+<p id="interventionEpisode" class="notice"></p>
+<p>恢复策略已请求，系统会继续运行。可以现在填写，也可稍后在最终质量评价中补填。</p>
+<fieldset id="interventionChoices"><legend>请选择一项</legend>
+<div class="actions grade-buttons">
+<button type="button" data-reason="F01_early" onclick="chooseIntervention('F01_early')">early</button>
+<button type="button" data-reason="F02_retry" onclick="chooseIntervention('F02_retry')">retry</button>
+<button type="button" data-reason="F03_roll" onclick="chooseIntervention('F03_roll')">roll</button>
+<button type="button" data-reason="F04_other" onclick="chooseIntervention('F04_other')">other</button>
+</div>
+</fieldset>
+<p class="muted">丢弃只取消本段接管标注，数据仍保留，有效标注按策略段处理。原始控制来源保留用于追溯。</p>
+<p id="interventionError" class="error" role="alert"></p>
+<div class="actions" id="interventionActions"><button id="submitIntervention" class="primary" disabled onclick="submitIntervention()">提交</button><button onclick="deferIntervention()">稍后填写</button><button id="discardIntervention" type="button" data-reason="discard" onclick="chooseIntervention('discard')">🗑 丢弃本段接管</button><button class="stop" onclick="stop()">停止采集</button></div>
+</dialog>
 <dialog id="qualityDialog" aria-labelledby="qualityTitle">
 <h2 id="qualityTitle">本次采集评价</h2>
 <p id="qualityEpisode" class="notice"></p><p id="qualityResult"></p>
@@ -193,7 +210,51 @@ function renderDagger(d){
  }
  $('daggerResume').disabled=!executionActive||resumeIntent||daggerPending&&!followBusy||!!d?.communication_error||!['HOLD','HOLDING',...humanModes].includes(mode);
  if(d?.communication_error)$('daggerError').textContent=d.communication_error;
+ renderInterventionDialog(d);
 }
+let interventionReview=null,interventionChoice=null,interventionSaving=false;
+const interventionDeferred=new Set();
+function renderInterventionDialog(d){
+ const dialog=$('interventionDialog');
+ const ids=d?.pending_reviews||(d?.pending_review!=null?[d.pending_review]:[]);
+ const identifier=ids.find(id=>!interventionDeferred.has(d.run_id+':'+id));
+ if(!executionActive||!d||d.mode==='STOPPED'||identifier==null){
+  if(dialog.open)dialog.close();interventionReview=null;return;
+ }
+ const key=d.run_id+':'+identifier;
+ if(interventionReview?.key!==key){
+  interventionReview={key,run_id:d.run_id,intervention_id:identifier};interventionChoice=null;
+  $('interventionError').textContent='';chooseIntervention(null);
+  $('interventionEpisode').textContent='第 '+identifier+' 次接管 · 恢复策略后评价';
+ }
+ $('submitIntervention').disabled=interventionSaving||!interventionChoice||!!d.communication_error;
+ $('interventionChoices').disabled=interventionSaving;
+ $('discardIntervention').disabled=interventionSaving;
+ if(!dialog.open&&!document.querySelector('dialog[open]'))dialog.showModal();
+}
+function deferIntervention(){
+ if(interventionSaving)return;
+ if(interventionReview)interventionDeferred.add(interventionReview.key);
+ $('interventionDialog').close();interventionReview=null;renderInterventionDialog(daggerState);
+}
+function chooseIntervention(choice){
+ interventionChoice=choice;
+ for(const button of $('interventionDialog').querySelectorAll('button[data-reason]')){
+  const selected=button.dataset.reason===choice;button.setAttribute('aria-pressed',String(selected));button.classList.toggle('primary',selected);
+ }
+ $('submitIntervention').disabled=interventionSaving||!choice||!!daggerState?.communication_error;
+}
+async function submitIntervention(){
+ const current=interventionReview;if(!current||!interventionChoice||interventionSaving)return;
+ const review={intervention_id:current.intervention_id,discard:interventionChoice==='discard',failure_code:interventionChoice==='discard'?null:interventionChoice};
+ interventionSaving=true;renderInterventionDialog(daggerState);
+ try{
+  const result=await api('dagger-command',{command:'review_intervention',run_id:current.run_id,request_id:crypto.randomUUID(),expected_generation:daggerState.generation,review},1500);
+  if(interventionReview?.key===current.key)renderDagger(result);
+ }catch(e){$('interventionError').textContent=e.message;}
+ finally{interventionSaving=false;await refresh();}
+}
+$('interventionDialog').addEventListener('cancel',event=>{event.preventDefault();deferIntervention()});
 function toggleFollowing(side='left'){
  if(!daggerState||!executionActive||resumeIntent||daggerPending&&!followBusy)return;
  const current=daggerSide(daggerState,side);
@@ -522,7 +583,7 @@ function showQualityDialog(row,output=qualityOutput){
  $('qualityEpisode').textContent=row.archive?.episode||row.relative;
  const failed=row.execution.outcome==='FAILED'||row.recording_status!=='COMPLETE';
  $('qualityResult').textContent=failed?'本次采集异常退出，建议选择 C · 报错。 '+(row.execution.reason||row.recording_error||''):
-  '录制已收尾，请选择逐次接管原因和数据质量。';
+  '录制已收尾，请选择数据质量；已提交的接管原因无需重复填写。';
  $('qualityDialogError').textContent='';
  renderDaggerAnnotation(row);
  for(const g of ['A','B','C','D'])$('grade'+g).disabled=false;
@@ -540,8 +601,16 @@ function renderDaggerAnnotation(row){
  $('annotationNote').value=row.note||'';
  const ids=row.intervention_ids,box=$('annotationInterventions');box.replaceChildren();
  $('annotationFields').hidden=!row.archive;$('annotationFields').disabled=!row.archive;
- $('annotationHint').textContent=Array.isArray(ids)?(ids.length?'本次共接管 '+ids.length+' 次，已按实际记录全部列出，不设次数上限。每次选一个原因，原因可以相同。':'本次没有人工接管，只需选择质量等级。'):'这条历史录制缺少接管记录，可以先保存质量评价。';
- for(const id of ids||[]){const label=document.createElement('label'),select=document.createElement('select');label.textContent='第 '+id+' 次接管的原因';select.dataset.interventionId=String(id);reviewSelect(select,options.reasons,(d.segments||[]).find(x=>x.intervention_id===id)?.failure_code||'');label.append(select);box.append(label)}
+ const saved=row.intervention_reviews||[],discarded=saved.filter(x=>x.discard).length;
+ $('annotationHint').textContent=Array.isArray(ids)?'已填写的原因已默认选中，可在这里修改；未填写的接管请补齐。'+(discarded?' '+discarded+' 段已丢弃接管标注，数据保留。':''):'这条历史录制缺少接管记录，可以先保存质量评价。';
+ for(const id of ids||[]){
+  const prior=saved.find(x=>x.intervention_id===id&&!x.discard),label=document.createElement('label');
+  label.textContent='第 '+id+' 次接管的原因';
+  const select=document.createElement('select');select.dataset.interventionId=String(id);
+  reviewSelect(select,options.reasons,(d.segments||[]).find(x=>x.intervention_id===id)?.failure_code??prior?.failure_code??'');
+  label.append(select);
+  box.append(label);
+ }
 }
 function daggerAnnotationValue(){
  if($('annotationFields').disabled)return undefined;

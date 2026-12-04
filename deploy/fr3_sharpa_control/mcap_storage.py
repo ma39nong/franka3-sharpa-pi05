@@ -195,6 +195,9 @@ class McapEpisode:
             self.stream.flush(); os.fsync(self.stream.fileno())
         finally:
             self.stream.close()
+        if getattr(self, 'intervention_report', None):
+            from .intervention_labels import apply_mcap_reviews
+            apply_mcap_reviews(self.path, self.intervention_report)
         from mcap.reader import make_reader
         # Re-read CRCs and counts before declaring a short episode complete.
         with self.path.open('rb') as stream:
