@@ -134,15 +134,18 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
         elapsed = human_tick_elapsed(time.monotonic(), last_human_tick)
         try:
             candidate = core.last.copy()
-            candidate[hand] = smooth_hand_target(source['hand'], core.last[hand], measured[hand], elapsed,
-                                                 side=side, limits=hand_limits)
+            candidate[hand] = smooth_hand_target(
+                core.hand_target(side, source, starting=True), core.last[hand], measured[hand], elapsed,
+                side=side, limits=hand_limits)
             policy_command(core.last, candidate)  # Same range/slew validation as actual dispatch.
         except ValueError as error:
             label = '左侧' if side == 'left' else '右侧'
             raise ValueError(f'{label}开始跟随被拒绝，未改变控制权，继续主动保持。'
                              f'请检查手套输入及关节目标后重试。原因：{error}') from error
     core = DaggerAuthority(current.state, run_id=os.environ['SHARPA_DAGGER_RUN_ID'], emit=emit,
-                           validate_follow=validate_follow)
+                           validate_follow=validate_follow,
+                           hand_control=os.environ.get('SHARPA_DAGGER_HAND_CONTROL', 'absolute'),
+                           hand_limits=hand_limits)
     core.model_version = json.loads((directory/'dagger_manifest.json').read_text())['model_version']
     mapping = configuration(os.environ['SHARPA_GELLO_REPO'])
     inputs = InputCache(mapping)

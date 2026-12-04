@@ -39,7 +39,22 @@ def vector(value, size=58):
 
 
 class DaggerAuthority:
-    def __init__(self, initial, *, run_id, emit, clock=time.monotonic, validate_follow=None):
+    def __init__(self, initial, *, run_id, emit, clock=time.monotonic, validate_follow=None,
+                 hand_control='absolute', hand_limits=None):
+        if hand_control not in ('absolute', 'relative'):
+            raise ValueError('Invalid DAgger hand control mode')
+        self.hand_control = hand_control
+        if hand_control == 'relative':
+            from .sdk_direct import _hand_bounds_float32
+            limits = np.asarray(hand_limits, dtype=np.float64)
+            if (limits.shape != (22, 2) or not np.isfinite(limits).all()
+                    or np.any(limits[:, 0] > limits[:, 1])):
+                raise ValueError('Relative hand following requires native 22-joint limits')
+            self.hand_limits = limits.copy()
+            self.hand_lower, self.hand_upper = _hand_bounds_float32(limits)
+            storage = limits.astype(np.float32).astype(np.float64)
+            self.input_lower = np.minimum(limits[:, 0], storage[:, 0])
+            self.input_upper = np.maximum(limits[:, 1], storage[:, 1])
         self.lock = threading.RLock()
         self.run_id, self.emit, self.clock = run_id, emit, clock
         self.validate_follow = validate_follow
@@ -51,6 +66,7 @@ class DaggerAuthority:
         self.intervening = False
         self.sides = {side: dict(following=False, hold_since=None, hold_confirmed=False,
             previous_feedback=None, anchor=None, input_anchor=None, input_session=None,
+            hand_anchor=None, hand_input_anchor=None,
             input_ready=False, input_error=f'waiting for {side} GELLO and MANUS') for side in SIDES}
         self.lost_sides = set()
         self.reason = ''
@@ -70,6 +86,7 @@ class DaggerAuthority:
     def snapshot(self):
         with self.lock:
             return dict(run_id=self.run_id, mode=self.mode, generation=self.generation,
+                        hand_control=self.hand_control,
                         intervention_id=self.intervention_id if self.intervening else None,
                         hold_confirmed=self.mode == 'HOLD', sequence=self.sequence, frame_index=self.frame_index,
                         stage=self.stage, prompt=self.prompt, reason=self.reason,
@@ -87,7 +104,27 @@ class DaggerAuthority:
         self.hold = self.last.copy()
         self.reason = reason
         for state in self.sides.values():
-            state.update(following=False, hold_since=None, hold_confirmed=False, previous_feedback=None)
+            state.update(following=False, hold_since=None, hold_confirmed=False, previous_feedback=None,
+                         hand_anchor=None, hand_input_anchor=None)
+
+    def hand_target(self, side, source, *, starting=False):
+        """Map glove deltas from fixed per-follow anchors, never integrate feedback."""
+        hand = vector(source['hand'], 22)
+        if self.hand_control == 'absolute':
+            return hand
+        if np.any(hand < self.input_lower) or np.any(hand > self.input_upper):
+            from .sdk_direct import validate_hand_command
+            validate_hand_command(hand, side, limits=self.hand_limits)
+        state = self.sides[side]
+        if starting:
+            # Check admission against the held command, never the distant glove
+            # pose or a contact-blocked measured pose.
+            return self.last[SIDE_SLICES[side][1]].copy()
+        if state['hand_anchor'] is None or state['hand_input_anchor'] is None:
+            raise RuntimeError('Relative hand following has no active anchor')
+        target = (state['hand_anchor'].astype(np.float64)
+                  + hand.astype(np.float64) - state['hand_input_anchor'].astype(np.float64))
+        return np.clip(target, self.hand_lower, self.hand_upper).astype(np.float32)
 
     def _human_mode(self):
         following = [side for side in SIDES if self.sides[side]['following']]
@@ -145,7 +182,8 @@ class DaggerAuthority:
                 arm, hand = SIDE_SLICES[side]
                 self.hold[arm], self.hold[hand] = self.last[arm], self.last[hand]
                 self.sides[side].update(following=False, hold_since=None,
-                                       hold_confirmed=False, previous_feedback=None)
+                                       hold_confirmed=False, previous_feedback=None,
+                                       hand_anchor=None, hand_input_anchor=None)
             self._human_mode()
             self.event('human_hold', sides=selected)
         elif command in ('follow', 'follow_left', 'follow_right'):
@@ -165,10 +203,18 @@ class DaggerAuthority:
                 self.validate_follow(side, source, vector(measured))
             state.update(anchor=vector(measured)[arm], input_anchor=vector(source['arm'], 7),
                          input_session=source['session'], following=True, hold_confirmed=False)
+            if self.hand_control == 'relative':
+                state.update(hand_anchor=self.last[hand].copy(),
+                             hand_input_anchor=vector(source['hand'], 22))
             self._human_mode()
             self.source_lost_at = None
             self.lost_sides.clear()
-            self.event('human_follow', sides=[side])
+            details = dict(hand_control=self.hand_control)
+            if self.hand_control == 'relative':
+                details.update(hand_robot_anchor=state['hand_anchor'].tolist(),
+                               hand_input_anchor=state['hand_input_anchor'].tolist(),
+                               hand_anchor_basis='software_dispatched_target')
+            self.event('human_follow', sides=[side], **details)
         elif command == 'resume':
             if self.mode != 'HOLD':
                 raise ValueError('Hold and confirm stability before resuming policy')
@@ -240,7 +286,7 @@ class DaggerAuthority:
                         raise ValueError('Invalid GELLO mapping')
                     target[arm] = state['anchor'] + np.clip(
                         (vector(source['arm'], 7)-state['input_anchor'])*sensitivity, -caps, caps)
-                    target[hand] = vector(source['hand'], 22)
+                    target[hand] = self.hand_target(side, source)
                     continue
                 stable = (gateway_ok and np.max(np.abs(measured[arm]-self.hold[arm])) <= .05
                           and state['previous_feedback'] is not None
@@ -289,11 +335,15 @@ class DaggerAuthority:
         return frame
 
     def end(self, reason):
-        if self.intervening and self.recorded_intervention:
-            self.emit(dict(schema='sharpa.dagger.event.v1', event='human_end',
-                           run_id=self.run_id, intervention_id=self.intervention_id,
-                           generation=self.generation, sequence=self.sequence,
-                           monotonic_ns=time.monotonic_ns(), reason=reason, sides=list(SIDES), incomplete=True))
-        self.emit(dict(schema='sharpa.dagger.event.v1',event='run_end',run_id=self.run_id,
-                       sequence=self.sequence,frame_index=self.frame_index,monotonic_ns=time.monotonic_ns(),reason=reason))
-        self.mode = 'STOPPED'
+        try:
+            if self.intervening and self.recorded_intervention:
+                self.emit(dict(schema='sharpa.dagger.event.v1', event='human_end',
+                               run_id=self.run_id, intervention_id=self.intervention_id,
+                               generation=self.generation, sequence=self.sequence,
+                               monotonic_ns=time.monotonic_ns(), reason=reason, sides=list(SIDES), incomplete=True))
+            self.emit(dict(schema='sharpa.dagger.event.v1',event='run_end',run_id=self.run_id,
+                           sequence=self.sequence,frame_index=self.frame_index,monotonic_ns=time.monotonic_ns(),reason=reason))
+        finally:
+            for state in self.sides.values():
+                state.update(following=False, hand_anchor=None, hand_input_anchor=None)
+            self.mode = 'STOPPED'

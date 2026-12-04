@@ -100,6 +100,7 @@ def execute_dagger(args):
             model=metadata, model_version=hashlib.sha256(json.dumps(metadata,sort_keys=True).encode()).hexdigest(),
             task_mode=args.task_mode, action_order=['left_arm_7','left_hand_22','right_arm_7','right_hand_22'],
             action_basis='absolute_software_dispatched_target',fps=30,
+            dagger_hand_control=os.environ.get('SHARPA_DAGGER_HAND_CONTROL', 'absolute'),
             policy_control_hz=30,human_control_hz=100,
             gello_config_sha256=hashlib.sha256((run.GELLO_REPO/'config/modes/gello.yaml').read_bytes()).hexdigest()))
         initial_owner = worker.request(dict(operation='dagger_start',broker_mode=args.broker_mode,

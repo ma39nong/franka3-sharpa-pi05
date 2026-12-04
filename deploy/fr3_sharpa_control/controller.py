@@ -98,7 +98,10 @@ def probe(mode, port):
 
 
 class DeploymentController:
-    def __init__(self, root):
+    def __init__(self, root, *, dagger_hand_control='absolute'):
+        if dagger_hand_control not in ('absolute', 'relative'):
+            raise ValueError('Invalid DAgger hand control mode')
+        self.dagger_hand_control = dagger_hand_control
         self.root = Path(root).resolve()
         self.cache = self.root / ".deployment/control_bindings"
         self.cache.parent.mkdir(parents=True, exist_ok=True)
@@ -156,6 +159,7 @@ class DeploymentController:
     def snapshot(self):
         with self.lock:
             state = dict(self.state)
+            state['dagger_hand_control'] = self.dagger_hand_control
             directory = self.directory
             model_directory = self.model_directory
             execution_directory = self.execution_directory
@@ -310,7 +314,10 @@ class DeploymentController:
         return result
 
     def preview(self, values):
-        return DeploymentSettings(**values).plan(cache=self.cache, machine_root=self.root)
+        # This process's CLI selects the mapping; preferences and HTTP requests
+        # must not silently change it, including when replaying a saved plan.
+        return DeploymentSettings(**{**values, 'dagger_hand_control': self.dagger_hand_control}).plan(
+            cache=self.cache, machine_root=self.root)
 
     @staticmethod
     def _model_identity(plan):
@@ -459,7 +466,9 @@ class DeploymentController:
                         archive_parent = plan["settings"].get("dagger_output") or str(Path(plan["settings"]["output"]) / "DAgger")
                     begin(self.directory, archive_parent=archive_parent,
                           recording_format=plan_environment(plan)["SHARPA_RECORD_FORMAT"])
-                write_json(self.root / ".deployment/control_last.json", persisted_values if persisted_values is not None else values)
+                remembered = dict(persisted_values if persisted_values is not None else values)
+                remembered.pop('dagger_hand_control', None)
+                write_json(self.root / ".deployment/control_last.json", remembered)
                 # Save only evidence bound to both manifest and statistics, never path alone.
                 self.cache.mkdir(parents=True, exist_ok=True)
                 write_json(self.cache / f"{plan['model']['identity']}.json", {"semantics": plan["model"]["semantics"]})

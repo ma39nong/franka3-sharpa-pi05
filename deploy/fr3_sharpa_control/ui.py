@@ -108,6 +108,7 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 </fieldset>
 </details>
 <p class="muted">双侧接管后主动保持；左臂＋左手、右臂＋右手可分别开始跟随。同一控制服务持续运行；恢复策略会重新观测与推理。</p>
+<p id="daggerHandControl" class="muted">手部跟随：绝对</p>
 <div id="daggerStatus" class="notice" role="status">未启用 DAgger</div>
 <div class="dagger-controls" aria-label="DAgger 操作台">
 <button id="daggerTakeover" onclick="daggerCommand('takeover')" disabled title="Space：双侧接管；接管期间再次踩下恢复策略">接管双侧</button>
@@ -473,6 +474,7 @@ function renderModelStop(s){
  button.title=s.execution_running?'请先停止执行并等待硬件清理完成，再停止推理':!s.model_owned&&!s.model_loading?'当前界面未管理此推理进程；请点击启动推理重新核对原 GUI 服务，或在原终端停止':'停止推理服务';
 }
 async function refresh(){try{let s=await api('status');busy=s.running;
+$('daggerHandControl').textContent='手部跟随：'+(s.dagger_hand_control==='relative'?'增量':'绝对');
 executionActive=s.execution_running;
 homeRunning=!!s.home?.running;
 renderDagger(s.dagger);
@@ -722,8 +724,8 @@ function choosePath(path){$(pickerTarget).value=path;$('picker').close();invalid
 </script></html>"""
 
 
-def server_for(root, *, port=8766):
-    controller = DeploymentController(root)
+def server_for(root, *, port=8766, dagger_hand_control='absolute'):
+    controller = DeploymentController(root, dagger_hand_control=dagger_hand_control)
     controller.storage.start_monitor()
     token = secrets.token_urlsafe(32)
     defaults = {"repository": str(root), "output": str(desktop() / "Sharpa部署记录"), "steps": 15, "rounds": 0, "task_mode": "none", "initial_stage": "pickup_1", "prompt": DEFAULT_PROMPT, "image_input": "auto",
@@ -735,6 +737,7 @@ def server_for(root, *, port=8766):
     defaults.pop("camera_policy", None)
     defaults.pop("crop_device", None)
     defaults.setdefault("dagger_recording_format", "mcap")
+    defaults.pop('dagger_hand_control', None)  # Only this launch's CLI selects it.
     defaults["recovery_confirmed"] = False  # Reauthorization is never restored from a saved checkbox.
     task_setup_defaults = {}
     with suppress(OSError, ValueError, KeyError):
@@ -883,9 +886,12 @@ def server_for(root, *, port=8766):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument('--relative', action='store_true',
+                        help='Use anchored relative hand following during DAgger (default: absolute)')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
-    server = server_for(root, port=args.port)
+    server = server_for(root, port=args.port,
+                        dagger_hand_control='relative' if args.relative else 'absolute')
     closing = threading.Event()
     def shutdown(*_):
         if closing.is_set():
