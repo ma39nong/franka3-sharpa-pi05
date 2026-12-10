@@ -191,6 +191,12 @@ class DeploymentController:
                 state["interaction_crop"] = crop
         state["task"] = self.task_status()
         state['dagger'] = self.dagger_status()
+        state['policy_candidate'] = None
+        if execution_directory:
+            with suppress(OSError, ValueError):
+                candidate = json.loads((Path(execution_directory)/'policy_candidate_status.json').read_text())
+                candidate['age_s'] = max(0., (time.monotonic_ns()-candidate['updated_monotonic_ns'])/1e9)
+                state['policy_candidate'] = candidate
         state["agent"] = self.agent.snapshot()
         # Keep detailed files on disk; UI always has the same three terminal panes.
         groups = {
@@ -637,10 +643,27 @@ class DeploymentController:
         raise TimeoutError("GPU模型预热/身份握手超时")
 
     def _stop_recorder(self):
-        if self.socket and self.socket.exists():
-            with suppress(OSError, RuntimeError, ValueError):
+        if self.socket:
+            with suppress(OSError):
+                # Both recorder backends observe this marker. A synchronous
+                # stop RPC times out during large MCAP finalization and adds
+                # competing close requests; process exit is the completion ACK.
                 mark_stop(self.socket)
-                rpc(self.socket, "stop", timeout=3)
+
+    def _wait_for_recorder(self):
+        """Keep cleanup owned until the writer exits; never interrupt a flush."""
+        if self.recorder is None:
+            return
+        started = time.monotonic()
+        while True:
+            try:
+                self.recorder.wait(timeout=1)
+                return
+            except subprocess.TimeoutExpired:
+                elapsed = int(time.monotonic() - started)
+                self.update('recording_finalizing',
+                    f'正在等待录制器写盘、标注更新及完整性校验完成（已等待 {elapsed} 秒）；完成后弹出质量评价',
+                    stop_requested=True)
 
     def stop(self, *, operator_requested=False):
         self.agent.set_mode("manual")
@@ -827,24 +850,22 @@ class DeploymentController:
             with self.lock:
                 self.cleanup_running = True
             self._stop_recorder()
-            if self.recorder:
-                try:
-                    self.recorder.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    interrupt(self.recorder)
-                    failure = failure or "录制器未正常关闭，视频未导出"
-            if env.get("SHARPA_RECORD_FORMAT") == "mcap" and self.recorder:
-                try:
-                    recording = json.loads((directory / "recording.json").read_text())
-                    if recording.get("status") not in ("COMPLETE", "NOT_STARTED"):
-                        failure = failure or "MCAP录制未完整收尾：" + str(recording.get("error") or recording.get("status"))
-                except (OSError, ValueError) as error:
-                    failure = failure or f"MCAP收尾报告不可读：{error}"
+            # Hardware cleanup must not wait for multi-GB annotation/hash I/O.
             if hardware_up and (not runtime_started or not cleanup_verified):
                 try:
                     self._command(["bash", "deploy/fr3_sharpa_runtime/hardware.sh", "stop"], "hardware_cleanup", env, cancellable=False)
                 except Exception as error:
                     failure = f"{failure or ''} 硬件清理：{error}"
+            self._wait_for_recorder()
+            if self.recorder:
+                try:
+                    recording = json.loads((directory / "recording.json").read_text())
+                    if recording.get("status") not in ("COMPLETE", "NOT_STARTED"):
+                        failure = failure or "录制未完整收尾：" + str(recording.get("error") or recording.get("status"))
+                    if self.recorder.returncode not in (0, 130):
+                        failure = failure or f'录制器进程异常退出，退出码 {self.recorder.returncode}'
+                except (OSError, ValueError) as error:
+                    failure = failure or f"录制收尾报告不可读：{error}"
             if self.dagger_endpoint and (directory/'dagger/frames.jsonl').is_file():
                 try:
                     self._queue_dagger_export(directory)

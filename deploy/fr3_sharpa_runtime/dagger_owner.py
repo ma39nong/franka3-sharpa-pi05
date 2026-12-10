@@ -16,13 +16,14 @@ from .policy_prepare import target_chunk
 from .policy_execution import install_policy_rtc, policy_command, prepare_policy_actions
 from .protocol import DT_NS, LEFT_SHARPA_SLICE, RIGHT_SHARPA_SLICE
 from .ros_transport import RTCCommandLimiter, validate_action_ranges
-from .stage_handoff import StageTimeline as RTCTimeline, HandoffTrajectoryRejected
+from .stage_handoff import StageTimeline as RTCTimeline, HandoffTrajectoryRejected, validate_command_step
+from .resume_handoff import prepare_resume
 from .sdk_direct import chunk_command_frames, hand_joint_limits, _hand_bounds_float32, validate_hand_command
 
 
 HUMAN_HAND_SPEED_RAD_S = 0.8
 HUMAN_CONTROL_HZ = 100
-DISPATCH_MAX_LATE_PERIODS = 2
+DISPATCH_MAX_GAP_S = 0.150
 
 
 def dispatch_period(mode):
@@ -35,14 +36,15 @@ def human_tick_elapsed(now, last_tick):
 
 
 def dispatch_due(now, due, period, *, last_dispatch=None):
-    """Allow one isolated missed tick, then rebase instead of bursting to catch up."""
-    gap_limit = (DISPATCH_MAX_LATE_PERIODS+1)*period
-    if last_dispatch is not None and now-last_dispatch > gap_limit:
+    """Enforce the dispatch gap budget and rebase late ticks without catch-up bursts."""
+    gap_limit = DISPATCH_MAX_GAP_S
+    late_limit = gap_limit - period
+    if last_dispatch is not None and now > last_dispatch + gap_limit:
         raise RuntimeError(f'DAgger 30Hz dispatch deadline missed: dispatch gap {(now-last_dispatch)*1000:.3f}ms '
                            f'> {gap_limit*1000:.3f}ms')
-    if now-due > DISPATCH_MAX_LATE_PERIODS*period:
+    if now > due + late_limit:
         raise RuntimeError(f'DAgger 30Hz dispatch deadline missed: lateness {(now-due)*1000:.3f}ms '
-                           f'> {DISPATCH_MAX_LATE_PERIODS*period*1000:.3f}ms')
+                           f'> {late_limit*1000:.3f}ms')
     return now if now-due > period else due
 
 
@@ -177,6 +179,10 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
     policy_limiter = limiter if mode == 'rtc' and initial_request.get('online_task_handoff') else None
     entry_bridge_until = None
     stage_handoff = None
+    candidate_seed = None
+    serial_plan = None
+    installed_query = {}
+    resume_admission = None
     first_tick = next_tick = time.monotonic()
     latest_report = dict(policy_done=True, consumed_since_install=0, phase=0)
     def reply(value):
@@ -185,7 +191,8 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
     executor.resume_stream()
     first_tick = next_tick = time.monotonic()
     core.last_contact = first_tick
-    reply(dict(status='PASS', operation='dagger_start', dagger=core.snapshot()))
+    reply(dict(status='PASS', operation='dagger_start', dagger=core.snapshot(),
+               candidate_config=dict(gateway_speed=gateway_speed, limited=policy_limiter is not None)))
     reason = 'owner closed'
     commands = OwnerCommands(sys.stdin)
     publishers = InputPublishers(node)
@@ -200,8 +207,8 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
         lateness_ms = (now-due)*1000
         fields = dict(schema='sharpa.dagger.event.v1', run_id=core.run_id,
                       monotonic_ns=time.monotonic_ns(), lateness_ms=lateness_ms,
-                      limit_ms=DISPATCH_MAX_LATE_PERIODS*policy_period*1000,
-                      dispatch_gap_limit_ms=(DISPATCH_MAX_LATE_PERIODS+1)*policy_period*1000,
+                      limit_ms=(DISPATCH_MAX_GAP_S-policy_period)*1000,
+                      dispatch_gap_limit_ms=DISPATCH_MAX_GAP_S*1000,
                       since_dispatch_ms=None if last_dispatch is None else (now-last_dispatch)*1000,
                       previous_tick=previous_tick)
         try:
@@ -249,7 +256,19 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
                 if now-core.last_contact > 5:
                     raise RuntimeError('Local DAgger controller lease expired')
                 previous_generation = core.generation
+                previous_intervention = core.intervention_id if core.intervening else None
                 pending = control.apply(current.state, human)
+                if (initial_request.get('policy_candidate') and core.intervening
+                        and core.intervention_id != previous_intervention):
+                    from .policy_candidate import export_curve
+                    candidate_seed = dict(last=core.last.tolist(), sampled_at=time.monotonic(),
+                        query=installed_query, curve=None, serial=None)
+                    if (timeline is not None and stage_handoff is None and timeline.switch is None
+                            and not getattr(timeline, 'entry_pending', lambda t:False)(now)):
+                        candidate_seed['curve'] = export_curve(timeline)
+                    elif timeline is None and serial_plan is not None and frames is not None:
+                        candidate_seed['serial'] = dict(actions=serial_plan['actions'].tolist(),
+                            start=serial_plan['start'].tolist(), frame_index=frame_index)
                 acknowledgements = []
                 with ack_lock:
                     gateway = dict(ack)
@@ -269,6 +288,7 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
                     entry_bridge_until = None
                     plan_done = True
                     stage_handoff = None
+                    resume_admission = None
                 if core.mode != 'POLICY':
                     stage_handoff = None
                     timeline = frames = None
@@ -286,11 +306,16 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
                         return
                     if operation == 'dagger_status':
                         acknowledgements.append(dict(status='PASS', dagger=core.snapshot(), **latest_report))
+                    elif operation == 'dagger_candidate_seed':
+                        acknowledgements.append(dict(status='PASS', seed=candidate_seed or dict(
+                            last=core.last.tolist(), sampled_at=now, query={}, curve=None, serial=None),
+                            dagger=core.snapshot()))
                     elif operation == 'dagger_stage_switch':
                         if request['generation'] != core.generation or core.mode != 'POLICY' or core.intervening:
                             acknowledgements.append(dict(status='PASS', rejected=True))
                             continue
-                        if timeline is None or frame_index < bridge_steps or mode != 'rtc':
+                        if (timeline is None or frame_index < bridge_steps or mode != 'rtc'
+                                or getattr(timeline, 'entry_pending', lambda t:False)(now)):
                             acknowledgements.append(dict(status='PASS', entry_pending=True))
                             continue
                         boundary = timeline.begin_switch(request['task_epoch'], request['request_id'], now,
@@ -314,7 +339,8 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
                         except HandoffTrajectoryRejected as error:
                             acknowledgements.append(dict(status='PASS', rejected=True, reason=str(error)))
                             continue
-                        stage_handoff = dict(token=result['token'], stage=request['stage'], prompt=request['prompt'])
+                        stage_handoff = dict(token=result['token'], stage=request['stage'], prompt=request['prompt'],
+                                             query=request.get('query', {}))
                         core.event('stage_handoff_armed', **result)
                         acknowledgements.append(dict(status='PASS', **result, prediction_clipping=clipping))
                     elif operation == 'dagger_request_policy':
@@ -336,7 +362,8 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
                         acknowledgements.append(dict(status='PASS', dagger=core.snapshot()))
                     elif operation == 'dagger_snapshot':
                         if (request['generation'] != core.generation or core.mode != 'POLICY'
-                                or timeline is None or frame_index < bridge_steps or timeline.switch is not None):
+                                or timeline is None or frame_index < bridge_steps or timeline.switch is not None
+                                or getattr(timeline, 'entry_pending', lambda t:False)(now)):
                             acknowledgements.append(dict(status='PASS', rejected=True))
                         else:
                             context = timeline.snapshot(now, delay_steps=request['delay_steps'],
@@ -344,6 +371,49 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
                                 hard_prefix=request.get('hard_prefix', False))
                             context['previous_actions'] = context['previous_actions'].tolist()
                             acknowledgements.append(dict(status='PASS', context=context))
+                    elif operation == 'dagger_resume_candidate':
+                        if (request['generation'] != core.generation or core.mode != 'RESUMING'
+                                or not core.intervening or not core.resume_token
+                                or request.get('resume_token') != core.resume_token):
+                            acknowledgements.append(dict(status='PASS', rejected=True, reason='obsolete restoration authority'))
+                            continue
+                        def validate_window(window):
+                            # Existing validator expects (50,58); overlap windows
+                            # to keep all transitions when serial playback is slow.
+                            for start in range(0, len(window), 49):
+                                section = window[start:start+50]
+                                padded = target_chunk(section[-1])
+                                padded[:len(section)] = section
+                                validate_action_ranges(padded)
+                        try:
+                            now = time.monotonic()
+                            entry = prepare_resume(request.get('snapshot'), dict(
+                                run_id=core.run_id, control_intervention_id=core.intervention_id,
+                                stage=request.get('stage'), prompt=request['prompt'], model_version=core.model_version,
+                                mode=mode, speed_scale=initial_request['speed_scale'],
+                                execute_steps=initial_request['execute_steps']), core.last, now,
+                                prepare=lambda actions:prepare_policy_actions(actions,limiter=policy_limiter,
+                                    max_correction_rad=request['prediction_clip_rad']), validate=validate_window,
+                                step=lambda before,after:validate_command_step(before,after,gateway_speed),
+                                task_epoch=request.get('task_epoch',0))
+                            # Admission includes IPC, projection and bridge validation time.
+                            fresh_prediction_budget_s(entry['captured'],time.monotonic_ns())
+                        except (ValueError, KeyError, TypeError, TimeoutError) as error:
+                            core.event('resume_candidate_rejected', token=core.resume_token, reason=str(error))
+                            acknowledgements.append(dict(status='PASS',rejected=True,reason=str(error)))
+                            continue
+                        timeline, frames = entry['timeline'], entry['frames']
+                        frame_index = 0
+                        bridge_steps = entry['bridge_steps'] if mode=='serial' else 0
+                        pending_rtc_actions = entry_bridge_until = stage_handoff = serial_plan = None
+                        if not core.accept_policy(request['generation'], stage=request.get('stage'), prompt=request['prompt']):
+                            raise RuntimeError('DAgger restoration authority changed during admission')
+                        installed_query = request['snapshot']['query']
+                        resume_admission = dict(token=core.resume_token,**entry['metrics'])
+                        core.event('resume_candidate_armed', **resume_admission)
+                        plan_done = False
+                        acknowledgements.append(dict(status='PASS',skipped=timeline.skipped if timeline else 0,
+                            resume_candidate=entry['metrics'],prediction_clipping=entry['clipping']))
                     elif operation == 'dagger_install':
                         if request['generation'] != core.generation or core.mode not in ('POLICY','RESUMING'):
                             acknowledgements.append(dict(status='PASS', rejected=True, reason='obsolete authority'))
@@ -374,12 +444,19 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
                                 action_validation_ms=(admission_ns-request_received_ns)/1e6,
                                 observation_age_ms=(admission_ns-request['captured_monotonic_ns'])/1e6)
                             core.event('fresh_prediction_admission', **admission_timing)
-                            fresh_prediction_budget_s(
-                                request['captured_monotonic_ns'], time.monotonic_ns())
+                            try:
+                                fresh_prediction_budget_s(request['captured_monotonic_ns'], time.monotonic_ns())
+                            except ValueError as error:
+                                if request.get('resume_fallback') and core.mode=='RESUMING' and core.intervening:
+                                    acknowledgements.append(dict(status='PASS',rejected=True,
+                                        refresh_prediction=True,reason=str(error)))
+                                    continue
+                                raise
                             count = initial_request['execute_steps'] if mode == 'serial' else 50
                             frames, bridge_steps = chunk_command_frames(actions, current.state,
                                 execute_steps=count, speed_scale=initial_request['speed_scale'],
                                 approach_speed_rad_s=initial_request['approach_speed_rad_s'])
+                            serial_plan = dict(actions=actions, start=current.state.copy())
                             frame_index = 0
                             timeline = None
                             pending_rtc_actions = actions if mode == 'rtc' else None
@@ -387,6 +464,10 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
                             result = dict(skipped=0, admission_timing=admission_timing)
                         if not core.accept_policy(request['generation'], stage=request.get('stage'), prompt=request['prompt']):
                             raise RuntimeError('DAgger authority changed during install')
+                        installed_query = request.get('query', {})
+                        if request.get('resume_fallback'):
+                            core.event('resume_candidate_fallback', token=core.resume_token,
+                                       reason=request['resume_fallback'], query_id=installed_query.get('query_id'))
                         plan_done = False
                         acknowledgements.append(dict(status='PASS', **result, prediction_clipping=clipping))
                     else:
@@ -473,9 +554,13 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
                 mark('sdk_send_ms')
                 current_operation = 'arm_publish'
                 sequence, stamp = publish(command)
+                if resume_admission is not None:
+                    core.event('resume_candidate_applied', **resume_admission)
+                    resume_admission = None
                 if timeline is not None:
                     timeline.mark_dispatched(now, command)
                     if stage_handoff and timeline.applied_token == stage_handoff['token']:
+                        installed_query = stage_handoff['query']
                         core.accept_policy(core.generation, stage=stage_handoff['stage'], prompt=stage_handoff['prompt'])
                         core.event('stage_handoff_applied', token=stage_handoff['token'])
                         stage_handoff = None

@@ -156,9 +156,13 @@ class Capture:
         self.accepted_counts={ch['topic']:0 for ch in channels};self.queue_high_watermark=0
         self.camera_quality=CameraRecordingQuality(ch['source_topic'] for ch in channels if is_camera_image(ch['source_topic']))
         self.report={'status':'PREPARED','recording_format':'mcap','started_unix_ns':None,'intervention_ids':[]}
+        from deploy.fr3_sharpa_runtime.policy_candidate import CandidateCoverage, TOPIC
+        self.candidate_coverage = CandidateCoverage() if any(ch['topic']==TOPIC for ch in channels) else None
         self.persist()
 
     def persist(self):
+        if self.candidate_coverage is not None:
+            self.report['policy_candidate']=self.candidate_coverage.report(final=self.finished.is_set())
         if self.writer is not None:
             self.report['payload_directory']=str(self.writer.target if self.writer.target.exists() else self.writer.directory)
         write_json(self.directory/'recording.json',dict(self.report,error=self.error,
@@ -265,6 +269,9 @@ class Capture:
         metadata_path=self.directory/'model_metadata.json'
         identity.update(policy_identity(run,json.loads(metadata_path.read_text()) if metadata_path.exists() else None))
         identity['intervention_ids']=self.report['intervention_ids']
+        if self.candidate_coverage is not None:
+            from deploy.fr3_sharpa_runtime.policy_candidate import contract
+            identity['policy_candidate_contract']=contract()
         if any(ch.get('adapter')=='split_gateway_command' for ch in self.channels):
             identity['action_storage_layout']='four-joint-state-command-streams-v2'
             identity['action_semantics']={'arms':'gateway_validated_target','hands':'sdk_submitted_target'}
@@ -392,6 +399,9 @@ class Capture:
                     stamp_ns=stamp,device_id='rig',topic=topic,error_code='',description='DAgger control context changed',context=context)
                 with (self.writer.directory/'events.jsonl').open('a') as stream:stream.write(json.dumps(event)+'\n')
                 self.last_context=context
+        elif ch.get('adapter')=='policy_candidate':
+            value=native(msg); candidate=json.loads(msg.data); stamp=candidate['stamp_ns']
+            if self.candidate_coverage is not None:self.candidate_coverage.add(candidate)
         elif kind==VIDEO_TYPE:
             stamp=stamp_ns(msg)
             value=prepared
@@ -409,6 +419,7 @@ class Capture:
                 event=json.loads(value['data'])
                 from deploy.fr3_sharpa_runtime.intervention_review import record_event
                 record_event(self.report,event)
+                if getattr(self,'candidate_coverage',None) is not None:self.candidate_coverage.event(event)
         elif kind=='tf2_msgs/msg/TFMessage':
             stamp=rx
             if topic=='/tf_static' and self.profile.get('static_extrinsics'):
@@ -461,8 +472,11 @@ class Capture:
                 camera_failure=self.camera_quality.check(time.monotonic(),final=True)
                 if not self.error and camera_failure:
                     self.error='MCAP camera quality failed: '+json.dumps(camera_failure)
-                self.writer.identity.update({key:self.report[key] for key in
-                    ('intervention_reviews','control_intervention_ids') if key in self.report})
+                annotations={key:self.report[key] for key in
+                    ('intervention_reviews','control_intervention_ids') if key in self.report}
+                if self.candidate_coverage is not None:
+                    annotations['policy_candidate']=self.candidate_coverage.report(final=True)
+                if annotations:self.writer.identity.update(annotations)
                 self.writer.intervention_report = self.report
                 self.writer.close(self.error)
                 self.report['status']='FAILED' if self.error else 'COMPLETE'
@@ -515,7 +529,10 @@ def main(args):
         def handle(self):
             try:reply=capture.request(json.loads(self.rfile.readline(65536))['operation'])
             except Exception as error:reply=dict(status='FAIL',error=str(error))
-            self.wfile.write(json.dumps(reply).encode()+b'\n')
+            try:
+                self.wfile.write(json.dumps(reply).encode()+b'\n')
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # A timed-out caller may leave while finalization continues.
     server=socketserver.ThreadingUnixStreamServer(str(args.socket),Handler);server.daemon_threads=True
     args.socket.chmod(0o600);threading.Thread(target=server.serve_forever,daemon=True).start()
     for sig in (signal.SIGINT,signal.SIGTERM):signal.signal(sig,lambda *_:capture.finished.set())

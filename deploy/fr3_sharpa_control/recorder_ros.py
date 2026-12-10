@@ -55,9 +55,16 @@ class BagCapture:
         self.counts = {name: 0 for name in ALL_TOPICS}
         self.report = {"status": "PREPARED", "topics": ALL_TOPICS, "started_unix_ns": None, "intervention_ids": []}
         self.error = None
+        from deploy.fr3_sharpa_runtime.policy_candidate import CandidateCoverage, TOPIC
+        self.candidate_coverage = CandidateCoverage() if TOPIC in ALL_TOPICS else None
+        if self.candidate_coverage is not None:
+            from deploy.fr3_sharpa_runtime.policy_candidate import contract
+            self.report['policy_candidate_contract']=contract()
         self.stop_marker = stop_marker
 
     def persist(self):
+        if self.candidate_coverage is not None:
+            self.report['policy_candidate'] = self.candidate_coverage.report(final=self.finished.is_set())
         write_json(self.directory / "recording.json", {**self.report, "counts": self.counts,
                     "missing_topics": [name for name in TOPICS if not self.counts[name]]})
 
@@ -123,6 +130,10 @@ class BagCapture:
                 if topic == '/dagger/events':
                     from deploy.fr3_sharpa_runtime.intervention_review import record_event
                     record_event(self.report, json.loads(message.data))
+                    if self.candidate_coverage is not None:
+                        self.candidate_coverage.event(json.loads(message.data),rx_ros_ns)
+                elif topic == '/recording/policy_candidate' and self.candidate_coverage is not None:
+                    self.candidate_coverage.add(json.loads(message.data))
             except Exception as error:
                 self._fail(error)
 

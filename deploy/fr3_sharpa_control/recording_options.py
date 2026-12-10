@@ -33,6 +33,9 @@ def optional_channels():
     if os.environ.get('SHARPA_RECORD_TACTILE')=='1':
         from deploy.fr3_sharpa_runtime.tactile_recording import channels as tactile_channels
         channels.extend(tactile_channels())
+    if os.environ.get('SHARPA_DAGGER_ENABLED')=='1':
+        from deploy.fr3_sharpa_runtime.policy_candidate import recording_channel
+        channels.append(recording_channel())
     return channels
 
 

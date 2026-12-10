@@ -84,11 +84,14 @@ class DaggerAuthority:
         self.input_ready = False
         self.input_error = 'waiting for left GELLO and MANUS'
         self.source_lost_at = None
+        self.resume_preparing = False
+        self.resume_token = None
 
     def snapshot(self):
         with self.lock:
             return dict(run_id=self.run_id, mode=self.mode, generation=self.generation,
                         hand_control=self.hand_control,
+                        resume_preparing=self.resume_preparing, resume_token=self.resume_token,
                         pending_review=self.pending_reviews[-1] if self.pending_reviews else None,
                         pending_reviews=list(self.pending_reviews),
                         intervention_reviews=[dict(r) for r in self.intervention_reviews],
@@ -106,6 +109,7 @@ class DaggerAuthority:
 
     def invalidate(self, reason):
         self.generation += 1
+        self.resume_preparing, self.resume_token = False, None
         self.hold = self.last.copy()
         self.reason = reason
         for state in self.sides.values():
@@ -194,6 +198,7 @@ class DaggerAuthority:
             if not any(self.sides[side]['following'] for side in selected):
                 raise ValueError('Hold requires human following')
             self.generation += 1
+            self.resume_preparing, self.resume_token = False, None
             self.reason = 'operator hold'
             # Freeze only the requested side; the other side retains its anchor.
             for side in selected:
@@ -219,6 +224,7 @@ class DaggerAuthority:
             # leaves both the existing hold target and the other side unchanged.
             if self.validate_follow is not None:
                 self.validate_follow(side, source, vector(measured))
+            self.resume_preparing, self.resume_token = False, None
             state.update(anchor=vector(measured)[arm], input_anchor=vector(source['arm'], 7),
                          input_session=source['session'], following=True, hold_confirmed=False)
             hand_control = self.hand_control_for_side(side)
@@ -234,16 +240,27 @@ class DaggerAuthority:
                                hand_input_anchor=state['hand_input_anchor'].tolist(),
                                hand_anchor_basis='software_dispatched_target')
             self.event('human_follow', sides=[side], **details)
+        elif command == 'prepare_resume':
+            if not self.intervening or self.mode not in ('HOLD', 'HOLDING'):
+                raise ValueError('Stop human following before preparing policy restoration')
+            self.resume_preparing, self.resume_token = True, request_id
+            self.event('resume_preparing', token=request_id)
+        elif command == 'cancel_resume':
+            # A lost GUI acknowledgement must never revoke an applied restoration.
+            if self.mode in ('HOLD', 'HOLDING', *HUMAN_MODES):
+                self.resume_preparing, self.resume_token = False, None
         elif command == 'resume':
             if self.mode != 'HOLD':
                 raise ValueError('Hold and confirm stability before resuming policy')
             if self.intervention_id not in self.pending_reviews and not any(
                     row['intervention_id'] == self.intervention_id for row in self.intervention_reviews):
                 self.pending_reviews.append(self.intervention_id)
-            self.invalidate('explicit resume; fresh observation required')
+            token = self.resume_token or request_id
+            self.invalidate('explicit resume; candidate admission or fresh prediction required')
+            self.resume_token = token
             self.mode = 'RESUMING'
             self.source_lost_at = None
-            self.event('resume_requested')
+            self.event('resume_requested', token=token)
         elif command == 'review_intervention':
             from .intervention_review import validate_review
             row = validate_review(review)
@@ -273,6 +290,7 @@ class DaggerAuthority:
             self.event('human_end', intervention_id=self.intervention_id, reason='policy restored', sides=list(SIDES))
             self.pending_intervention_end = True
         self.mode, self.stage, self.prompt = 'POLICY', stage, prompt
+        self.resume_preparing = False
         self.event('policy_applied')
         return True
 

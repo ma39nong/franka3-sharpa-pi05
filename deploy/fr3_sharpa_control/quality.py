@@ -278,6 +278,7 @@ def summary(directory):
             "intervention_ids": recording.get('intervention_ids'),
             "intervention_reviews": recording.get('intervention_reviews', []),
             "control_intervention_ids": recording.get('control_intervention_ids', recording.get('intervention_ids')),
+            "policy_candidate": recording.get('policy_candidate'),
             "archive_directory": str(archive_directory) if storage else None,
             "archive_pending": archive_pending, "recording_status": bag_status,
             "recording_error": recording.get("error"), "counts": recording.get("counts", {}),

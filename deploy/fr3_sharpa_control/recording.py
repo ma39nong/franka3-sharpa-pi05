@@ -177,9 +177,12 @@ def compact_finalize(directory):
                 episode.setdefault('recording_id',value['run_id'])
                 episode.setdefault('source_type','hg_dagger' if value.get('archive') else 'eval')
                 episode['intervention_ids']=reports.get('recording.json',episode.get('run_summary',{}).get('recording.json',{})).get('intervention_ids',episode.get('intervention_ids'))
-                for field in ('intervention_reviews', 'control_intervention_ids'):
+                for field in ('intervention_reviews', 'control_intervention_ids', 'policy_candidate'):
                     report=reports.get('recording.json',episode.get('run_summary',{}).get('recording.json',{}))
                     if field in report:episode[field]=report[field]
+                if report.get('policy_candidate'):
+                    from deploy.fr3_sharpa_runtime.policy_candidate import contract
+                    episode['policy_candidate_contract']=contract()
                 if value.get('recording_format')=='rosbag' and not episode.get('source_id'):
                     from .dagger_metadata import policy_identity
                     run=reports.get('run.json',episode.get('run_summary',{}).get('run.json',{}))

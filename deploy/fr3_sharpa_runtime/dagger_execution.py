@@ -7,7 +7,9 @@ from pathlib import Path
 import shlex
 import signal
 import subprocess
+import sys
 import time
+import uuid
 
 from .dagger import fresh_prediction_budget_s, HUMAN_MODES
 from .dagger_io import AuditWriter, rpc as dagger_rpc
@@ -18,6 +20,7 @@ from .task_control import TaskControl, TaskLease, TaskServer
 from .task_stages import stage
 from .stage_handoff import (HandoffObservationExpired, handoff_prediction_budget,
                             handoff_retry_budget)
+from .resume_handoff import prediction_snapshot
 
 
 def execute_dagger(args):
@@ -30,7 +33,7 @@ def execute_dagger(args):
     directory = Path(args.execution_trace_dir).expanduser().resolve()
     directory.mkdir(parents=True, exist_ok=True)
     staged = args.task_mode != 'none'
-    task = task_server = lease = worker = inputs = None
+    task = task_server = lease = worker = inputs = candidate = None
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='dagger-prediction')
     future = None
     audit = AuditWriter(directory/'dagger-inference')
@@ -102,10 +105,24 @@ def execute_dagger(args):
             action_basis='absolute_software_dispatched_target',fps=30,
             dagger_hand_control=os.environ.get('SHARPA_DAGGER_HAND_CONTROL', 'absolute'),
             policy_control_hz=30,human_control_hz=100,
+            policy_candidate=dict(enabled=True,topic='/recording/policy_candidate',
+                schema='sharpa.policy_candidate.v1',sample_rate_hz=30,unit='rad',basis='absolute',
+                executed=False,semantics='software_target_before_hardware_output'),
+            policy_resume=dict(candidate_online_handoff=True,max_observation_age_ms=240,
+                bridge_steps=[6,12],fallback='fresh_prediction_then_original_entry'),
             gello_config_sha256=hashlib.sha256((run.GELLO_REPO/'config/modes/gello.yaml').read_bytes()).hexdigest()))
         initial_owner = worker.request(dict(operation='dagger_start',broker_mode=args.broker_mode,
             execute_steps=args.execute_steps,speed_scale=args.execute_speed_scale,
-            approach_speed_rad_s=args.prepare_speed_rad_s,online_task_handoff=staged),timeout=20)
+            approach_speed_rad_s=args.prepare_speed_rad_s,online_task_handoff=staged,
+            policy_candidate=True),timeout=20)
+        from .candidate_client import CandidateClient
+        candidate_config = dict(mode=args.broker_mode, execute_steps=args.execute_steps, speed_scale=args.execute_speed_scale,
+                 approach_speed_rad_s=args.prepare_speed_rad_s, prediction_clip_rad=args.prediction_clip_rad,
+                 model_version=hashlib.sha256(json.dumps(metadata,sort_keys=True).encode()).hexdigest(),
+                 **initial_owner['candidate_config'])
+        candidate = CandidateClient(['pixi','run','--locked','-e','ros2','bash','-lc',env_prefix+
+            'exec python -m deploy.fr3_sharpa_runtime.candidate_worker'], run.ROS_PROJECT, candidate_config,
+            Path(os.environ['SHARPA_DAGGER_DIRECTORY'])/'policy_candidate_status.json')
         if task:
             task.ready()
         else:
@@ -113,11 +130,35 @@ def execute_dagger(args):
         last_generation = None
         requested_task_version = None
         switch_boundary = switch_ticket = None
-        def predict(ticket, generation, context, boundary=None):
+        resume_cache_attempt = None
+        resume_refresh_identity, resume_refresh_count = None, 0
+        def refresh_resume(authority, reason):
+            nonlocal resume_refresh_identity, resume_refresh_count
+            identity = (authority['generation'],authority.get('resume_token'))
+            if identity != resume_refresh_identity:
+                resume_refresh_identity, resume_refresh_count = identity, 0
+            if resume_refresh_count:
+                raise TimeoutError('DAgger restoration prediction repeatedly exceeded 240ms admission: '+reason)
+            resume_refresh_count += 1
+            emit(event='resume_prediction_refresh',reason=reason,generation=authority['generation'])
+        def resume_request(snapshot, ticket, authority):
+            return dict(operation='dagger_resume_candidate', snapshot=snapshot,
+                generation=authority['generation'],resume_token=authority.get('resume_token'),
+                stage=ticket['stage_id'] if ticket else None, prompt=ticket['prompt'] if ticket else args.prompt,
+                task_epoch=ticket['stage_version'] if ticket else 0,
+                prediction_clip_rad=args.prediction_clip_rad)
+        def predict(ticket, generation, context, boundary=None, shadow=False):
+            query_id = uuid.uuid4().hex
             prompt = ticket['prompt'] if ticket else args.prompt
             timeout = context['prefix_attention_horizon']/30 if context else 5.
             if boundary is not None:
                 timeout = min(timeout, handoff_retry_budget(boundary, time.monotonic()))
+            if shadow:
+                # A timed-out read-only observation process must not poison all
+                # later shadow retries (nor a subsequent explicit restoration).
+                previous = run._observation_worker
+                if previous is not None and previous.process.poll() is not None:
+                    previous.close(); run._observation_worker = None
             observation = run.live_observation(args.ros_overlay,prompt,timeout_s=timeout)
             budget = (handoff_prediction_budget(boundary, observation['_captured_monotonic_ns']/1e9, time.monotonic())
                       if boundary is not None else timeout if context else fresh_prediction_budget_s(
@@ -125,12 +166,20 @@ def execute_dagger(args):
             if budget <= 0:
                 raise ValueError('DAgger observation expired before inference')
             infer = getattr(runtime, 'infer_task_chunk', runtime.infer_chunk)
+            inference_started = time.monotonic_ns()
             result = infer(observation, rtc_context=context, response_timeout=budget)
+            completed = time.monotonic_ns()
             return dict(result=result, receipt=runtime.last_receipt if context else None,
                         captured=observation['_captured_monotonic_ns'],ticket=ticket,
                         generation=generation, prompt=prompt,
-                        completed_monotonic_ns=time.monotonic_ns(),
+                        completed_monotonic_ns=completed, observation_state=observation['observation/state'].tolist(),
+                        query=dict(query_id=query_id,captured_monotonic_ns=observation['_captured_monotonic_ns'],
+                            topic_stamp_ns=observation['_topic_stamp_ns'],
+                            inference_started_monotonic_ns=inference_started,inference_completed_monotonic_ns=completed,
+                            rtc_token=context.get('token') if context else None,
+                            rtc_source_sha256=context.get('source_sha256') if context else None),
                         inference_timing=dict(getattr(runtime, 'last_timing', {})))
+        candidate_status_at = 0.
         while True:
             if inputs.poll() is not None:
                 raise RuntimeError('DAgger input-only launcher exited; see dagger-inputs.log')
@@ -178,7 +227,7 @@ def execute_dagger(args):
                                 emit(event='online_switch_boundary', boundary=switch_boundary,
                                      stage_version=task.data['stage_version'])
                         if switch_boundary is None:
-                            # First start / unfinished entry / human recovery retain the old admission.
+                            # First start and unfinished task entries retain their original admission.
                             response = worker.request({'operation':'dagger_request_policy','generation':generation},timeout=2)
                         if response.get('rejected'):
                             continue
@@ -193,8 +242,64 @@ def execute_dagger(args):
                                 emit(event='online_switch_applied', token=switch_boundary['token'],
                                      stage_version=switch_ticket['stage_version'])
                         switch_boundary = switch_ticket = None
+            keep_candidate = authority.get('intervention_id') is not None and mode in ('RESUMING','HOLD','HOLDING',*HUMAN_MODES)
+            shadow_ticket = None
+            if keep_candidate:
+                if task:
+                    with task.lock:
+                        stage_id = task.data.get('manual_selected_stage') or task.data['requested_stage']
+                        shadow_ticket = dict(stage_id=stage_id, prompt=task.stage(stage_id).prompt)
+                else:
+                    shadow_ticket = dict(stage_id=None, prompt=args.prompt)
+                key = (authority['intervention_id'], shadow_ticket['stage_id'], shadow_ticket['prompt'])
+                if candidate.key != key and time.monotonic() >= candidate.retry_at:
+                    source = worker.request({'operation':'dagger_candidate_seed'},timeout=2)
+                    seed = source['seed']
+                    # A manually selected different Prompt must start from a
+                    # fresh observation, not continue the previous stage curve.
+                    if shadow_ticket['stage_id'] != authority.get('stage') or (candidate.key and candidate.key != key):
+                        seed = {**seed, 'curve':None, 'serial':None, 'query':{}}
+                    entered = candidate.request('enter', authority={**authority,
+                        'stage':shadow_ticket['stage_id'], 'prompt':shadow_ticket['prompt']}, seed=seed)
+                    if entered is not None:
+                        candidate.key = key
+                if candidate.key is not None and time.monotonic() >= candidate_status_at:
+                    candidate.request('status'); candidate_status_at=time.monotonic()+.5
+            elif candidate.key is not None:
+                candidate.request('leave'); candidate.key = None
             last_generation = generation
             if future is not None and future.done():
+                if getattr(future, 'shadow', False):
+                    pending_shadow, future = future, None
+                    usable = (keep_candidate and candidate.key == pending_shadow.candidate_key
+                              and candidate.worker is pending_shadow.candidate_worker
+                              and candidate.epoch == pending_shadow.candidate_epoch)
+                    try:
+                        prediction = pending_shadow.result()
+                        if usable:
+                            candidate.request('install', actions=prediction['result'][1].tolist(),
+                                receipt=prediction['receipt'],state=prediction['observation_state'],
+                                query=prediction['query'],epoch=pending_shadow.candidate_epoch)
+                            if mode=='RESUMING':
+                                # Promote this same completed query. A virtual RTC
+                                # receipt is never passed to the physical timeline.
+                                ticket = task.ticket() if task else None
+                                matching = ticket is None or (ticket['stage_id'],ticket['prompt'])==pending_shadow.candidate_key[1:]
+                                if matching:
+                                    pending_shadow.ticket = (ticket,generation,None)
+                                    pending_shadow.shadow = False
+                                    pending_shadow.resume_source = prediction_snapshot(
+                                        prediction['result'][1],prediction['query'],
+                                        {**authority,'stage':shadow_ticket['stage_id'],'prompt':shadow_ticket['prompt']},
+                                        candidate_config,context=pending_shadow.ticket_context,
+                                        anchor=pending_shadow.candidate_anchor,epoch=pending_shadow.candidate_epoch)
+                                    future = pending_shadow
+                    except Exception as error:
+                        if usable:
+                            candidate.request('failure',reason=str(error),epoch=pending_shadow.candidate_epoch)
+                    if future is None:
+                        continue
+                completed_future = future
                 ticket, prediction_generation, context = future.ticket
                 valid = prediction_generation == generation and mode in ('POLICY','RESUMING')
                 if task:
@@ -219,6 +324,14 @@ def execute_dagger(args):
                 if not valid:
                     emit(event='obsolete_prediction_discarded',generation=prediction_generation)
                     continue
+                restoring = mode=='RESUMING' and authority.get('intervention_id') is not None
+                if restoring:
+                    resume_cache_attempt = (generation,authority.get('resume_token'))
+                    try:
+                        fresh_prediction_budget_s(result['captured'],time.monotonic_ns())
+                    except ValueError as error:
+                        refresh_resume(authority,str(error))
+                        continue
                 if switch_boundary is not None:
                     try:
                         handoff_prediction_budget(switch_boundary, result['captured']/1e9, time.monotonic())
@@ -238,17 +351,30 @@ def execute_dagger(args):
                     captured_monotonic_ns=result['captured'], receipt=result['receipt'],
                     install_request_monotonic_ns=install_request_ns,
                     prediction_clip_rad=args.prediction_clip_rad, prompt=result['prompt'],
-                    stage=ticket['stage_id'] if ticket else None)
+                    stage=ticket['stage_id'] if ticket else None, query=result['query'])
+                def install_result():
+                    if restoring:
+                        source = getattr(completed_future,'resume_source',None) or prediction_snapshot(
+                            actions,result['query'],{**authority,'stage':request['stage'],'prompt':request['prompt']},candidate_config)
+                        online = worker.request(resume_request(source,ticket,authority),timeout=2)
+                        if not online.get('rejected'):
+                            return online
+                        request.update(receipt=None,resume_fallback=online.get('reason','online entry unavailable'))
+                        # Reuse the already computed fresh prediction for the
+                        # original entry rather than waiting for another query.
+                    return worker.request(request,timeout=2)
                 if switch_boundary is not None:
                     request.update(operation='dagger_stage_handoff', ticket={**switch_boundary,
                         'captured_monotonic_s':result['captured']/1e9})
                 if task:
                     with task.installation(ticket) as admitted:
-                        installed = worker.request(request,timeout=2) if admitted else {'rejected':True}
+                        installed = install_result() if admitted else {'rejected':True}
                         if not installed.get('rejected') and switch_boundary is None:
                             task.activate(ticket, f'dagger:{generation}:{accepted}')
                 else:
-                    installed = worker.request(request,timeout=2)
+                    installed = install_result()
+                if installed.get('refresh_prediction'):
+                    refresh_resume(authority,installed.get('reason','restoration observation expired'))
                 if installed.get('rejected') and switch_boundary is not None:
                     handoff_retry_budget(switch_boundary, time.monotonic())
                     emit(event='online_switch_prediction_retry', reason=installed.get('reason','handover rejected'),
@@ -265,10 +391,50 @@ def execute_dagger(args):
                          prompt=request['prompt'],receipt=result['receipt'],installation=installed,
                          captured_monotonic_ns=result['captured'],actions=actions.tolist())
                 continue
+            if mode in ('HOLD','HOLDING',*HUMAN_MODES) and keep_candidate and future is None and candidate.key is not None:
+                response = candidate.request('predict',priority=authority.get('resume_preparing',False),settings=dict(
+                    delay_steps=settings.initial_delay_steps if trained else max(delays),
+                    schedule=settings.prefix_attention_schedule,weight=settings.max_guidance_weight,hard_prefix=trained))
+                if response is not None and response.get('ticket') is not None:
+                    ticket = response['ticket']
+                    future = pool.submit(predict,shadow_ticket,generation,ticket['context'],shadow=True)
+                    future.ticket = (shadow_ticket,generation,ticket['context'])
+                    future.shadow = True
+                    future.candidate_key = candidate.key
+                    future.candidate_worker = candidate.worker
+                    future.candidate_epoch = ticket['epoch']
+                    future.ticket_context = ticket['context']
+                    future.candidate_anchor = ticket.get('anchor_monotonic_s')
             eligible = mode in ('RESUMING','POLICY')
             if task:
                 eligible = eligible and task.data['execution_state'] in ('RESUMING','SWITCHING','RUNNING')
             if eligible and future is None:
+                attempt = (generation,authority.get('resume_token'))
+                if keep_candidate and mode=='RESUMING' and resume_cache_attempt != attempt:
+                    resume_cache_attempt = attempt
+                    response = candidate.request('resume_snapshot') if candidate.key else None
+                    snapshot = (response or {}).get('snapshot')
+                    if snapshot is not None:
+                        ticket = task.ticket() if task else None
+                        identity = (snapshot.get('stage'),snapshot.get('prompt'))
+                        matching = identity == ((ticket['stage_id'],ticket['prompt']) if ticket else (None,args.prompt))
+                        installed = {'rejected':True}
+                        if matching:
+                            if task:
+                                with task.installation(ticket) as admitted:
+                                    if admitted:
+                                        installed = worker.request(resume_request(snapshot,ticket,authority),timeout=2)
+                                        if not installed.get('rejected'):
+                                            task.activate(ticket,f'dagger-resume:{generation}:{accepted}')
+                            else:
+                                installed = worker.request(resume_request(snapshot,ticket,authority),timeout=2)
+                        if not installed.get('rejected'):
+                            accepted += 1
+                            delays.append(installed['skipped'])
+                            emit(event='resume_cached_candidate_installed',generation=generation,installation=installed)
+                            continue
+                    emit(event='resume_candidate_refresh_requested',generation=generation,
+                         reason=(response or {}).get('reason','cached entry unavailable or rejected'))
                 due = mode == 'RESUMING' or (status.get('policy_done',False) if args.broker_mode=='serial'
                     else status['consumed_since_install'] >= args.execute_steps)
                 if switch_boundary is not None:
@@ -306,10 +472,20 @@ def execute_dagger(args):
         with protect_disable_confirmation():
             if lease:
                 lease.close()
+            if candidate:
+                try:
+                    candidate.interrupt()
+                except Exception as error:
+                    print('Candidate publisher interrupt: '+str(error),file=sys.stderr)
             try:
                 if worker:
                     worker.close()
             finally:
+                if candidate:
+                    try:
+                        candidate.close()
+                    except Exception as error:
+                        print('Candidate publisher cleanup: '+str(error),file=sys.stderr)
                 if inputs and inputs.poll() is None:
                     os.killpg(inputs.pid,signal.SIGINT)
                     try:

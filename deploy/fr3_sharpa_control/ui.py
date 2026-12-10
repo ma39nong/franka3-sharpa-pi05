@@ -2,6 +2,7 @@
 import argparse
 from contextlib import suppress
 import json
+import logging
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import secrets
@@ -108,8 +109,9 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 <p id="daggerTaskSetupStatus" class="notice" role="status">启用 DAgger 前请填写批次与任务设置。</p>
 </fieldset>
 </details>
-<p class="muted">双侧接管后主动保持；左臂＋左手、右臂＋右手可分别开始跟随。同一控制服务持续运行；恢复策略会重新观测与推理。</p>
+<p class="muted">双侧接管后主动保持；左臂＋左手、右臂＋右手可分别开始跟随。同一控制服务持续运行；恢复策略优先衔接有效候选，必要时重新观测与推理。</p>
 <p id="daggerHandControl" class="muted">手部跟随：绝对</p>
+<p id="policyCandidateStatus" class="muted">策略候选：接管期间持续推理并单独录制，不下发硬件。</p>
 <div id="daggerStatus" class="notice" role="status">未启用 DAgger</div>
 <div class="dagger-controls" aria-label="DAgger 操作台">
 <button id="daggerTakeover" onclick="daggerCommand('takeover')" disabled title="Space：双侧接管；接管期间再次踩下恢复策略">接管双侧</button>
@@ -357,6 +359,7 @@ async function daggerCommand(command){
   if(command==='resume'){
    await status();
    if(humanModes.includes(d.mode))await send('hold');
+   if(['HOLDING','HOLD'].includes(d.mode))await send('prepare_resume');
    const deadline=Date.now()+6000;
    while(d.mode==='HOLDING'){
     if(Date.now()>=deadline)throw Error('保持确认超时，请检查状态后重新恢复策略');
@@ -365,7 +368,10 @@ async function daggerCommand(command){
    if(d.mode!=='HOLD')throw Error('当前状态无法恢复策略，请重新操作');
   }
   await send(command);
- }catch(e){$('daggerError').textContent=e.message}
+ }catch(e){
+  if(command==='resume')try{await status();if(['HOLDING','HOLD',...humanModes].includes(d.mode))await send('cancel_resume')}catch(_){}
+  $('daggerError').textContent=e.message
+ }
  finally{resumeIntent=false;daggerPending=false;renderDagger(daggerState);void refresh()}
 }
 let daggerPedalDown=false;
@@ -534,13 +540,21 @@ function renderModelStop(s){
  button.disabled=s.execution_running||(!s.model_owned&&!s.model_loading);
  button.title=s.execution_running?'请先停止执行并等待硬件清理完成，再停止推理':!s.model_owned&&!s.model_loading?'当前界面未管理此推理进程；请点击启动推理重新核对原 GUI 服务，或在原终端停止':'停止推理服务';
 }
+function renderClassificationNotice(pending){
+ const prefix='请先完成上一段 DAgger 样本的质量分类：';
+ if($('error').textContent.startsWith(prefix))
+  $('error').textContent=pending?prefix+pending.episode:'';
+}
 async function refresh(){try{let s=await api('status');busy=s.running;
+renderClassificationNotice(s.execution_running?null:s.classification_pending);
 $('daggerHandControl').textContent='手部跟随：'+(s.dagger_hand_control==='left-relative'?'左手增量／右手绝对':s.dagger_hand_control==='right-relative'?'左手绝对／右手增量':s.dagger_hand_control==='relative'?'双手增量':'双手绝对');
 executionActive=s.execution_running;
 homeRunning=!!s.home?.running;
 renderDagger(s.dagger);
+const candidate=s.policy_candidate;
+$('policyCandidateStatus').textContent=candidate?'策略候选：'+(candidate.age_s>2&&candidate.trajectory_phase!=='idle'?'状态更新中断，请检查候选覆盖情况':({policy:'有效',approach:'衔接段',waiting_prediction:'等待新预测，保持上个候选',unavailable:'不可用，人工控制继续',not_ready:'等待首个候选',idle:'等待接管'}[candidate.trajectory_phase]||candidate.trajectory_phase))+(candidate.error?' · '+candidate.error:''):'策略候选：接管期间持续推理并单独录制，不下发硬件。';
 renderAgent(s.agent);renderTask(s.task);
-$('phase').textContent=({idle:'空闲',validating:'配置检查',hardware_up:'启动硬件',model_loading:'推理预热中',model_stopping:'停止推理中',model_ready:'推理就绪',model_off:'推理已停止',recording_ready:'准备录制',running:'执行中',stopping:'停止执行中',failed:'失败',stopped:'执行已停止',finished:'执行已完成'})[s.phase]||s.phase;
+$('phase').textContent=({idle:'空闲',validating:'配置检查',hardware_up:'启动硬件',model_loading:'推理预热中',model_stopping:'停止推理中',model_ready:'推理就绪',model_off:'推理已停止',recording_ready:'准备录制',recording_finalizing:'录制收尾中',running:'执行中',stopping:'停止执行中',failed:'失败',stopped:'执行已停止',finished:'执行已完成'})[s.phase]||s.phase;
 $('message').textContent=s.message;$('modelState').textContent=s.model_loading?'正在加载／停止':s.model_ready?(s.model_owned?'已就绪':'已就绪（外部终端）'):s.model_running?'未就绪':'未启动';$('executionState').textContent=s.execution_running?'执行／清理中':'未运行';
 if(s.interaction_crop){let r=s.interaction_crop;$('cropStatus').textContent=`局部图：${r.mode} · ${r.source_monotonic_ns==null?'模型预热样本':r.age_s>2?'画面已过期':'最新查询'} · 检测 ${r.detector_ms.toFixed(1)} ms / 恢复 ${(r.recovery_ms??0).toFixed(1)} ms / 裁剪合计 ${r.crop_total_ms.toFixed(1)} ms · 原图 ${r.source_size.join('×')} · ${JSON.stringify(r.counts)}`;$('cropPreview').style.display='block';$('cropPreview').src='/api/crop-preview?t='+r.updated_wall_time}else{$('cropPreview').style.display='none';$('cropStatus').textContent='局部图：等待四路模型启动及新观测'}
 $('stop').disabled=homeRunning?s.home.phase==='stopping':!s.execution_running||s.stop_requested;$('stop').textContent=homeRunning?'取消回Home':'停止执行';$('start').disabled=busy||homeRunning||executionStarting||Boolean(s.classification_pending)||!s.model_ready||JSON.stringify(s.model_key)!==approvedModelKey||approved!==JSON.stringify(config());$('startModel').disabled=busy||!$('checkpoint').value;renderModelStop(s);$('preview').disabled=busy;
@@ -625,6 +639,7 @@ function renderRecordingQuality(){
   r.archive_pending?'等待后台导出完成后归档到 '+r.grade+'/':'',
   '执行：'+r.execution.outcome+' · 录制：'+r.recording_status+' · 评级：'+(r.grade?r.grade+' '+r.label:'待评价'),
   r.annotation?'接管原因：已保存':'接管原因：尚未评价',
+  r.policy_candidate?'策略候选覆盖：'+r.policy_candidate.coverage+' · 有效 '+r.policy_candidate.valid_samples+'/'+r.policy_candidate.samples+' · 缺失区间 '+r.policy_candidate.missing_intervals.length:'',
   r.note?'已保存批注：'+r.note:'',
   r.execution.reason||'',r.recording_error||'',r.archive_error?'归档失败，原数据保留：'+r.archive_error:'',...r.warnings
  ].filter(Boolean).join(String.fromCharCode(10)):'暂无已收尾的录制。';
@@ -637,6 +652,12 @@ async function refreshRecordings(force=false){
   const rows=await api('recordings',{output});if(output!==$('output').value)return;
   rows.sort((a,b)=>(b.execution.ended_unix_ns||0)-(a.execution.ended_unix_ns||0));
   qualityRows=rows;qualityOutput=output;
+  if(qualityReview?.output===output&&!qualityReview.row.grade){
+   const updated=rows.find(r=>r.run_id===qualityReview.row.run_id);
+   if(updated?.grade&&updated.revision>qualityReview.row.revision){
+    $('qualityDialog').close();qualityReview=null;
+   }
+  }
   renderRecordingQuality();
   const pending=rows.find(r=>r.archive&&r.can_rate&&!r.history.some(e=>!e.automatic)&&!qualityDismissed.has(r.run_id));
   if(!executionActive&&pending)showQualityDialog(pending,output);
@@ -823,13 +844,18 @@ def server_for(root, *, port=8766, dagger_hand_control='absolute'):
 
         def send(self, status, data, kind="application/json; charset=utf-8"):
             body = data if isinstance(data, bytes) else data.encode() if isinstance(data, str) else json.dumps(data, ensure_ascii=False).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", kind)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                # A cancelled browser request has no response recipient. Do not
+                # turn it into another response on the same disconnected socket.
+                self.close_connection = True
 
         def allowed(self):
             host = self.headers.get("Host", "")
@@ -879,6 +905,7 @@ def server_for(root, *, port=8766, dagger_hand_control='absolute'):
                 else:
                     self.send(404, {"error": "Not found"})
             except Exception as error:
+                logging.getLogger(__name__).exception('GUI GET failed: %s', urlparse(self.path).path)
                 self.send(400, {"error": str(error)})
 
         def do_POST(self):
@@ -890,7 +917,12 @@ def server_for(root, *, port=8766, dagger_hand_control='absolute'):
                 size = int(self.headers.get("Content-Length", "0"))
                 if not 0 < size <= 65536:
                     raise ValueError("请求大小无效")
-                data = json.loads(self.rfile.read(size))
+                try:
+                    body = self.rfile.read(size)
+                except ConnectionResetError:
+                    self.close_connection = True
+                    return
+                data = json.loads(body)
                 if self.path == "/api/inspect":
                     result = inspect_checkpoint(data["checkpoint"], training_record=data.get("training_record", ""),
                                                 semantics=data.get("semantics", "auto"), cache=controller.cache,
@@ -945,6 +977,7 @@ def server_for(root, *, port=8766, dagger_hand_control='absolute'):
                     return
                 self.send(200, result)
             except Exception as error:
+                logging.getLogger(__name__).exception('GUI POST failed: %s', urlparse(self.path).path)
                 self.send(400, {"error": str(error)})
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)

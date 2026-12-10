@@ -6,16 +6,18 @@ import select
 import signal
 import time
 import threading
+from contextlib import suppress
 
 from .shutdown import DisableSettings, protect_disable_confirmation, stderr
 
 
 class MotionWorker:
-    def __init__(self, command, *, cwd, protocol_fd=False):
+    def __init__(self, command, *, cwd, protocol_fd=False, process_group=False):
         self._protocol_read = None
         self._closed = False
         self.shutdown_report = None
         self._direct = protocol_fd
+        self._process_group = process_group
         self._close_grace_s = DisableSettings.from_env().worker_grace_s if protocol_fd else 5.0
         self._previous_sigterm = None
         pass_fds = ()
@@ -31,7 +33,7 @@ class MotionWorker:
             stdout = subprocess.DEVNULL
         self.process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE,
                                         stdout=stdout, text=True, bufsize=1,
-                                        env=env, pass_fds=pass_fds, start_new_session=protocol_fd)
+                                        env=env, pass_fds=pass_fds, start_new_session=protocol_fd or process_group)
         if protocol_fd:
             os.close(write_fd)
             if threading.current_thread() is threading.main_thread():
@@ -96,10 +98,31 @@ class MotionWorker:
             try:
                 self.process.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self.process.terminate()
-                self.process.wait(timeout=5)
+                if self._process_group:
+                    with suppress(ProcessLookupError):
+                        os.killpg(self.process.pid, signal.SIGTERM)
+                else:
+                    self.process.terminate()
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    if not self._process_group:
+                        raise
+                    with suppress(ProcessLookupError):
+                        os.killpg(self.process.pid, signal.SIGKILL)
+                    self.process.wait(timeout=5)
         if self._protocol_read is not None:
             self._protocol_read.close()
+        if self._process_group:
+            # Reap orphaned wrapper children too; this opt-in path is used by
+            # the candidate-only publisher, never by the guarded SDK owner.
+            with suppress(ProcessLookupError):
+                os.killpg(self.process.pid, signal.SIGKILL)
+        if not self.process.stdin.closed:
+            with suppress(BrokenPipeError):
+                self.process.stdin.close()
+        if self.process.stdout is not None:
+            self.process.stdout.close()
 
     def _await_shutdown(self, deadline):
         pending = b""
