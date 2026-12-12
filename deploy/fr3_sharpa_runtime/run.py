@@ -397,7 +397,7 @@ def run_preflight_only(args) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(epilog="Shell launcher options: --model {full,lora,full-delta}, --list-models")
+    parser = argparse.ArgumentParser(epilog="Shell launcher options: --model {full,lora,full-delta,vlm-lora-delta}, --list-models")
     parser.add_argument("--mode", choices=("dry-run", "ros-test", "preflight-only", "prepare", "execute", "handoff-verify", "check"), default="dry-run")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--check", action="store_true", help="Print model/execution settings without ROS, SDK or model loading")
@@ -462,9 +462,8 @@ def main() -> None:
             stage(args.initial_stage, args.task_mode)
         except ValueError as error:
             parser.error(str(error))
-    if args.task_mode in ("tomato-b", "tomato-in-hand119") and (args.broker_mode != "rtc" or config.MODEL_PROFILE.name != "full-delta"
-            or args.sharpa_backend != "sdk_direct"):
-        parser.error("分阶段执行需要 full-delta / sdk_direct / RTC 类模式")
+    if args.task_mode != "none" and args.sharpa_backend != "sdk_direct":
+        parser.error("分阶段执行需要 sdk_direct")
     if args.train_paper_rtc:
         if args.train_rtc or args.paper_rtc:
             parser.error("Use --train-paper-rtc alone")
@@ -488,6 +487,8 @@ def main() -> None:
         parser.error("--train-rtc requires --broker-mode rtc and excludes --paper-rtc")
     if args.paper_rtc and args.broker_mode != "rtc":
         parser.error("--paper-rtc requires --broker-mode rtc")
+    if (args.train_rtc or args.paper_rtc) and config.MODEL_PROFILE.name == "vlm-lora-delta":
+        parser.error("vlm-lora-delta supports ordinary RTC only")
     if args.broker_mode == "rtc":
         from .rtc_stream import RTCSettings
         try:
@@ -495,11 +496,11 @@ def main() -> None:
                         args.rtc_prefix_attention_schedule, args.rtc_max_guidance_weight)
         except ValueError as error:
             parser.error(str(error))
-        if args.sharpa_backend != "sdk_direct" or config.MODEL_PROFILE.finetune_mode != "full":
-            parser.error("RTC currently supports only sdk_direct full/full-delta JAX deployments")
+        if args.sharpa_backend != "sdk_direct" or not config.MODEL_PROFILE.supports_rtc:
+            parser.error("RTC requires sdk_direct and an RTC-capable JAX profile")
         if args.initialization == "policy":
             parser.error("RTC supports current or Home initialization, not legacy policy prepare")
-        if args.num_chunks == 1 or args.num_chunks < 0 or not 1 <= args.execute_steps <= 24:
+        if (args.num_chunks == 1 and args.task_mode == "none") or args.num_chunks < 0 or not 1 <= args.execute_steps <= 24:
             parser.error("RTC needs --num-chunks 0 or >=2 and --execute-steps in [1, 24] (replan interval)")
     from .profiles import resolve_speed
     profile = resolve_speed(args.speed, args.execute_speed_scale)

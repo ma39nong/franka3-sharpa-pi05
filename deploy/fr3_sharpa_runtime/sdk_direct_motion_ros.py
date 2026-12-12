@@ -449,6 +449,13 @@ def main() -> None:
                     raise ValueError("execute_speed_scale must be finite and in (0, 1]")
                 current = fresh_feedback()
                 validate_action_ranges(target_chunk(current.state), check_slew=False)
+                if request.get("strict_start"):
+                    from .preflight import execute_preflight
+                    execute_preflight(validation_actions, current, now_ros_ns=node.get_clock().now().nanoseconds,
+                                      now_monotonic_ns=time.monotonic_ns())
+                    transition = target_chunk(selected[0])
+                    transition[0] = current.state
+                    validate_action_ranges(transition)
                 frames, bridge_frames = chunk_command_frames(
                     actions, current.state, speed_scale=speed_scale,
                     execute_steps=execute_steps,

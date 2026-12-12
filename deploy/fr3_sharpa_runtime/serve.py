@@ -13,7 +13,7 @@ from .timing import TimedPolicy, timed_server_class
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(epilog="Shell launcher options: --model {full,lora,full-delta}, --list-models")
+    parser = argparse.ArgumentParser(epilog="Shell launcher options: --model {full,lora,full-delta,vlm-lora-delta}, --list-models")
     parser.add_argument("--port", type=int, default=config.POLICY_PORT)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--check-only", action="store_true", help="Check metadata/statistics without loading weights")
@@ -34,8 +34,8 @@ def main() -> None:
         args.enable_rtc = True
     if args.enable_paper_rtc:
         args.enable_rtc = True
-    if args.enable_rtc and config.MODEL_PROFILE.finetune_mode != "full":
-        parser.error("RTC currently supports full/full-delta checkpoints only")
+    if args.enable_rtc and not config.MODEL_PROFILE.supports_rtc:
+        parser.error("Selected model profile does not support RTC")
     from .model_loader import checkpoint_contract, build_config
 
     metadata = checkpoint_contract()

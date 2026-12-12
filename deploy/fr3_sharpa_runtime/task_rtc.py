@@ -168,6 +168,68 @@ class TaskRTC:
             )
         return proof
 
+    def finish_rounds(self):
+        control = self.control
+        with control.lock:
+            if control.data["execution_state"] in ("PAUSING", "STOPPING", "FAULT"):
+                return True
+            control.data.update(safe_to_resume=False, stage_version=control.data["stage_version"] + 1)
+            control.transition("STOPPING", "configured chunk count reached")
+        # End the session, like a finite standalone run. Physical-hold proof is
+        # required for a resumable pause; here the worker exits permanently.
+        proof = self.backend.stop()
+        self.record("final_shutdown", proof=proof)
+        if not proof.get("hands_disabled") or not proof.get("old_stream_invalidated"):
+            raise RuntimeError("轮数已结束，但执行器退出或双手失能回读未确认")
+        control.transition("COMPLETED", "configured chunks finished; hardware session cleanup follows")
+        return False
+
+    def serial_tick(self, state):
+        c = self.control
+        if self.args.num_chunks and self.chunk_count >= self.args.num_chunks:
+            return self.finish_rounds()
+        if state == "SWITCH_REQUESTED":
+            with c.lock:
+                if c.data["execution_state"] == state:
+                    c.transition("SWITCHING", "serial chunk boundary; use the new stage prompt")
+            return True
+        if state not in ("RESUMING", "RUNNING", "SWITCHING"):
+            return True
+        if self.future is None:
+            self.backend.reauthorize()
+            self.submit()
+            return True
+        if not self.future.done():
+            if self.clock() > self.first_deadline:
+                raise TimeoutError("Serial stage prediction timed out")
+            return True
+        future, ticket = self.future, self.ticket
+        self.future = None
+        with c.installation(ticket) as valid:
+            if not valid:
+                self.record("inference_discarded", inference_request_id=ticket["request_id"])
+                return True
+            _, actions, _, captured = future.result()
+            if not 0 <= self.clock() - captured <= 0.2:
+                raise TimeoutError("Serial stage prediction expired before dispatch")
+            c.activate(ticket, f"{ticket['stage_version']}:{self.chunk_count + 1}")
+
+        def check_motion():
+            if (c.snapshot()["execution_state"] in ("PAUSING", "STOPPING", "FAULT")
+                    or self.clock() - c.last_contact > 5):
+                raise InterruptedError("Serial motion interrupted by stop, pause or lost contact")
+
+        try:
+            report = self.backend.serial_chunk(actions, initial=self.chunk_count == 0, on_poll=check_motion)
+        except InterruptedError:
+            # The outstanding command may still be running. Close its sole
+            # owner immediately, before any other request can consume its reply.
+            self.backend.stop()
+            return True
+        self.chunk_count += 1
+        self.record("serial_chunk_complete", inference_request_id=ticket["request_id"], report=report)
+        return True
+
     def tick(self):
         c = self.control
         snapshot = c.snapshot()
@@ -189,6 +251,12 @@ class TaskRTC:
                     return False
                 c.data.update(safe_to_resume=True, request_status="awaiting_reauthorization")
                 c.transition("PAUSED", "verified boundary; operator must explicitly authorize fresh execution")
+            return True
+        if getattr(self.args, "broker_mode", "rtc") == "serial":
+            return self.serial_tick(state)
+        if self.args.num_chunks and self.chunk_count >= self.args.num_chunks and self.streaming:
+            if self.backend.status()["consumed_since_install"] >= self.args.execute_steps:
+                return self.finish_rounds()
             return True
         if state in ("SWITCH_REQUESTED", "SWITCHING"):
             with c.lock:
@@ -371,9 +439,6 @@ class TaskRTC:
             with c.lock:
                 c.data["chunk_progress"] = status
             if self.future is None and status["consumed_since_install"] >= self.args.execute_steps:
-                if self.args.num_chunks and self.chunk_count >= self.args.num_chunks:
-                    c.command("pause", uuid.uuid4().hex, expected_version=c.data["stage_version"])
-                    return True
                 remaining = (50 - status["phase"]) / 30 - max(0, self.clock() - status["sampled_monotonic_s"])
                 budget = remaining - max(1, max(self.delays)) / 30 - 0.05
                 if budget <= 0:
@@ -487,6 +552,14 @@ class SDKTaskBackend:
     def reauthorize(self):
         if self.stopped:
             raise RuntimeError("SDK 已失能；必须结束本次运行并重新核对完整部署方案")
+
+    def serial_chunk(self, actions, *, initial, on_poll):
+        return self.worker.request(dict(
+            operation="chunk", actions=actions.tolist(), execute_steps=self.args.execute_steps,
+            execute_speed_scale=self.args.execute_speed_scale, approach_speed_rad_s=self.args.prepare_speed_rad_s,
+            prediction_clip_rad=self.args.prediction_clip_rad,
+            strict_start=initial and os.environ.get("SHARPA_TASK_SKIP_FIRST_TARGET_CHECK") != "1",
+        ), timeout=180, on_poll=on_poll)
 
     def start(self, actions, ticket, events_path, *, on_poll=None):
         strict_start = os.environ.get("SHARPA_TASK_SKIP_FIRST_TARGET_CHECK") != "1"

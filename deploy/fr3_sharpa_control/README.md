@@ -216,8 +216,11 @@ bash deploy/fr3_sharpa_control/ui.sh
 | 全量普通 Delta（双臂delta／双手absolute） | 普通串行、RTC |
 | 全量 Paper Delta v1 | 普通串行、Paper RTC |
 | 未合并 Absolute LoRA（VLM16／Expert32配方） | 普通串行 |
+| VLM LoRA＋动作专家全量 · Delta（VLM16，双臂增量／双手绝对） | 普通串行、普通 RTC |
 
-这不是通用权重加载器：LoRA Delta、其他动作顺序/维度/频率、未知模型变体、其他论文资产版本尚未接入。模式列表同时受所选仓库和模型限制；旧分支没有Paper适配时会阻止启动。现场硬件验证与离线模型验证分开记录。
+混合 Delta 权重可选“自动识别并填入”，或手动选择该模型类型。随包的 `bc_norm_metadata.json` 提供双臂 Delta 和图像路数信息，识别时会核对归一化文件的摘要。分阶段与不分阶段均可选择模型支持的推理模式。分阶段串行每轮执行指定前缀，再按当前阶段重新观测推理；RTC 沿用在线交接。轮数是整次执行的策略动作块数，0 表示持续，正整数表示达到上限后收尾。
+
+其他 LoRA Delta 结构、其他动作顺序/维度/频率、未知模型变体、其他论文资产版本尚未接入。模式列表同时受所选仓库和模型限制；旧分支没有Paper适配时会阻止启动。现场硬件验证与离线模型验证分开记录。
 
 Paper通过checkpoint自己的 `delta_paper.json`、`delta_paper.npz`、`norm_metadata.json` 和参数中的噪声状态自动识别；不能用手动选择Delta绕过缺失或冲突的资产。验证资产摘要、30Hz/50×58、双臂Delta掩码、统计范围、噪声矩阵与beta一致性。支持v1的global_quantile、global_zscore_arms、timestamp_zscore_arms，beta范围[0,1)。Paper T3对应的7999为timestamp_zscore_arms、beta0.5；7999只是训练步数，普通Delta的同名目录不能当作Paper权重。
 
@@ -254,7 +257,7 @@ bash deploy/fr3_sharpa_runtime/runtime.sh --model full-delta --check \
 | 模式 | UI设置 | 行为 |
 | --- | --- | --- |
 | 普通串行 | 可填1..50，如15或20 | 每轮执行对应模型动作前缀后重新推理 |
-| RTC／Paper RTC | 可填1..24，fast固定 | 后台重规划触发源节点；不是固定执行前缀；轮数0或至少2 |
+| RTC／Paper RTC | 可填1..24，fast固定 | 后台重规划触发源节点；不是固定执行前缀；分阶段轮数可为任意非负整数，不分阶段为0或至少2 |
 
 当前部署目录提供普通串行、RTC、Paper RTC和训练RTC模式。部署目录复用启动UI所用的OpenPI Python；Home文件优先选择目标仓库自己的配置，缺少时使用启动UI仓库的工作机配置，ROS overlay也可复用。选择Home时会在启动硬件前解析配置，缺失即报错。
 

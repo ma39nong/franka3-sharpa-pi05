@@ -31,20 +31,22 @@ def execute_task(args):
 
     profile = getattr(args, "task_mode", "tomato-b")
     task = TaskControl(run_id, args.initial_stage, emit=emit, profile=profile)
+    if args.broker_mode == "serial":
+        task.data["rtc_mode"] = "serial"
     server = TaskServer(path, task)
     lease = TaskLease(task, lambda: os.kill(os.getpid(), signal.SIGINT))
     lease.start()
     worker = backend = engine = None
     try:
         runtime = SharpaRuntime(args.policy_url, **{key: True for key in ("train_rtc", "paper_rtc") if getattr(args, key, False)})
-        metadata = runtime.inspect_metadata(require_rtc=True)
+        metadata = runtime.inspect_metadata(require_rtc=args.broker_mode == "rtc")
         if (
             not metadata.get("tomato_model")
             or metadata["tomato_model"].get("task_profile", "tomato-b") != profile
             or (profile == "tomato-in-hand119" and metadata["tomato_model"].get("stage_contract") != TASK_CONTRACTS[profile])
-            or metadata.get("model_profile") != "full-delta"
+            or metadata.get("model_profile") != run.config.MODEL_PROFILE.name
         ):
-            raise ValueError("任务服务与所选阶段流程或 Full Delta 配置不一致")
+            raise ValueError("任务服务与所选阶段流程或所选模型配方不一致")
         setup = args.ros_overlay / "setup.bash"
         if not setup.is_file():
             raise FileNotFoundError(setup)

@@ -46,6 +46,8 @@ def execute_dagger(args):
             task = TaskControl(os.environ['SHARPA_TASK_RUN_ID'], args.initial_stage,
                                profile=args.task_mode, emit=emit)
             task.dagger_mode = True
+            if args.broker_mode == 'serial':
+                task.data['rtc_mode'] = 'serial'
             task_server = TaskServer(os.environ['SHARPA_TASK_SOCKET'], task)
             lease = TaskLease(task, lambda: os.kill(os.getpid(), signal.SIGINT))
             lease.start()
@@ -193,6 +195,29 @@ def execute_dagger(args):
                 status = worker.request({'operation':'dagger_status'},timeout=2)
             authority = status['dagger']
             generation, mode = authority['generation'], authority['mode']
+            if task:
+                with task.lock:
+                    stage_state = task.data['execution_state']
+            if task and stage_state == 'STOPPING':
+                break
+            if task and args.num_chunks and accepted >= args.num_chunks and mode in ('POLICY', 'RESUMING'):
+                # Let the last prefix finish without accepting another chunk on
+                # a simultaneous stage change or return from takeover.
+                finished = (status.get('policy_done', False) if args.broker_mode == 'serial'
+                            else status.get('consumed_since_install', 0) >= args.execute_steps)
+                if finished or mode == 'RESUMING':
+                    with task.lock:
+                        if task.data['execution_state'] != 'STOPPING':
+                            task.data['finish_requested'] = True
+                            task.transition('STOPPING', 'configured chunk count reached')
+                    break
+                time.sleep(.01)
+                continue
+            if (task and args.broker_mode == 'serial' and mode == 'POLICY'
+                    and stage_state in ('SWITCH_REQUESTED', 'SWITCHING')
+                    and status.get('policy_done') is False):
+                time.sleep(.01)
+                continue
             if task:
                 with task.lock:
                     task.data['dagger_suspended'] = mode not in ('POLICY','RESUMING','IDLE') or (authority.get('intervention_id') is not None and mode != 'POLICY')

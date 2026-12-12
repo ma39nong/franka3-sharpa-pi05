@@ -70,7 +70,7 @@ def inspect_checkpoint(checkpoint, *, training_record="", semantics="auto", cach
         raise ValueError("训练 RTC 最大延迟必须为0..49整数")
     if image_input not in ("auto", "three", "four"):
         raise ValueError("图像输入请选择自动核对、三路或四路")
-    choices = {"auto": None, "full": "absolute", "full-delta": "delta", "lora": "absolute",
+    choices = {"auto": None, "full": "absolute", "full-delta": "delta", "lora": "absolute", "vlm-lora-delta": "delta",
                "paper-delta": "delta", "train-rtc-absolute": "absolute", "train-rtc-delta": "delta",
                "train-paper-rtc": "delta"}
     if model_type not in choices:
@@ -98,14 +98,21 @@ def inspect_checkpoint(checkpoint, *, training_record="", semantics="auto", cach
     from deploy.fr3_sharpa_runtime.model_profiles import get_model_profile
     from deploy.fr3_sharpa_runtime.model_profiles import validate_parameter_layout
     lora = any("lora" in key.lower() for key in entries)
+    adapter_profile = None
+    if lora:
+        # Detect the expert branch independently of the training action semantics.
+        expert_adapter = any("lora" in key.lower() and
+                             any(part["key"].endswith("_1") for part in entry["key_metadata"])
+                             for key, entry in entries.items())
+        adapter_profile = "lora" if expert_adapter else "vlm-lora-delta"
     if algorithm and lora:
         raise ValueError("Paper目前仅支持全量delta，不能套用LoRA")
     if manual:
-        if (model_type == "lora") != lora:
+        if (model_type if model_type in ("lora", "vlm-lora-delta") else None) != adapter_profile:
             raise ValueError("手动模型类型与LoRA/全量参数结构不一致")
         if (model_type in ("paper-delta", "train-paper-rtc")) != bool(algorithm):
             raise ValueError("手动模型类型与Paper归一化/噪声资产不一致")
-    validate_parameter_layout(entries, get_model_profile("lora" if lora else "full"))
+    validate_parameter_layout(entries, get_model_profile(adapter_profile or "full"))
     projections = {}
     for entry in entries.values():
         names = [part["key"] for part in entry.get("key_metadata", ())]
@@ -119,6 +126,19 @@ def inspect_checkpoint(checkpoint, *, training_record="", semantics="auto", cach
     from deploy.fr3_sharpa_runtime.deployment_options import input_route
     found = discover(root, training_record)
     warnings = found.pop("warnings")
+    if adapter_profile == "vlm-lora-delta":
+        bc_metadata = stats.with_name("bc_norm_metadata.json")
+        if bc_metadata.is_file():
+            record = json.loads(bc_metadata.read_text())
+            contract = record["contract"]
+            if record["norm_sha256"] != fingerprint(stats):
+                raise ValueError("BC 训练记录与归一化资产的 SHA-256 不一致")
+            if contract.get("delta_arms") is not True:
+                raise ValueError("该混合配方要求 BC 训练使用双臂 Delta")
+            found["semantics"] = "delta"
+            if contract.get("video_views") in (3, 4):
+                found["image_input"] = {3: "three", 4: "four"}[contract["video_views"]]
+
     # Manual settings always win over optional historical evidence.
     detected = semantics if semantics != "auto" else ("delta" if algorithm else found.get("semantics") or KNOWN_STATS.get(fingerprint(stats)))
     if manual:
@@ -127,7 +147,9 @@ def inspect_checkpoint(checkpoint, *, training_record="", semantics="auto", cach
     is_train = model_type.startswith("train-") if manual else bool(delay)
     if is_train and not 0 < delay < 50:
         raise ValueError("请填写训练 RTC 最大延迟（1..49）")
-    if lora and (is_train or detected == "delta"):
+    if adapter_profile == "vlm-lora-delta" and (is_train or detected == "absolute"):
+        raise ValueError("VLM LoRA＋动作专家全量配方要求双臂 Delta，支持普通串行和普通 RTC")
+    if adapter_profile == "lora" and (is_train or detected == "delta"):
         raise ValueError("当前加载器支持 LoRA Absolute 串行部署")
     stats_sha, manifest_sha = fingerprint(stats), fingerprint(manifest)
     from deploy.fr3_sharpa_runtime.tomato_model import identify
@@ -146,7 +168,7 @@ def inspect_checkpoint(checkpoint, *, training_record="", semantics="auto", cach
         trained = {"max_delay": delay, "record": None, "manual_confirmation": True,
                    "semantics": detected, "record_sha256": hashlib.sha256(f"{manifest_sha}:{stats_sha}:{delay}:{detected}".encode()).hexdigest()}
     supported_modes = ["serial"]
-    if not lora:
+    if get_model_profile(adapter_profile or "full").supports_rtc:
         supported_modes.append("train-paper-rtc" if trained and algorithm else "train-rtc" if trained else "paper-rtc" if algorithm else "rtc")
     identity = hashlib.sha256(json.dumps([manifest_sha, stats_sha, algorithm_identity(algorithm), trained, route], sort_keys=True).encode()).hexdigest()
     if views is None:
@@ -161,7 +183,7 @@ def inspect_checkpoint(checkpoint, *, training_record="", semantics="auto", cach
             "finetune_mode": "lora" if lora else "full", "semantics": detected,
             "evidence": "手动配置" if manual else "参数、算法资产及可选配置中的可识别字段",
             "warnings": warnings, "suggestions": found,
-            "profile": ("lora" if lora else "full-delta" if detected == "delta" else "full") if detected else None,
+            "profile": (adapter_profile or ("full-delta" if detected == "delta" else "full")) if detected else None,
             "action_dim": 58, "action_horizon": 50, "action_hz": 30}
 
 
@@ -236,8 +258,8 @@ class DeploymentSettings:
             raise ValueError("轮数/步数必须是整数，录制必须是布尔开关")
         if self.mode == "serial" and not 1 <= self.steps <= 50:
             raise ValueError("串行每轮执行动作数必须在1..50")
-        if self.mode in ("rtc", "paper-rtc", "train-rtc", "train-paper-rtc") and (self.speed != "fast" or not 1 <= self.steps <= 24 or self.rounds == 1):
-            raise ValueError("RTC需fast、1..24重规划触发节点，轮数0或至少2")
+        if self.mode in ("rtc", "paper-rtc", "train-rtc", "train-paper-rtc") and (self.speed != "fast" or not 1 <= self.steps <= 24 or (self.rounds == 1 and self.task_mode == "none")):
+            raise ValueError("RTC需fast、1..24重规划触发节点，不分阶段 RTC 的轮数为0或至少2")
         if type(self.train_rtc_max_delay) is not int or not 0 <= self.train_rtc_max_delay < 50:
             raise ValueError("训练RTC最大延迟必须为0..49整数，0表示自动识别")
         if type(self.rtc_initial_delay_steps) is not int or not 0 <= self.rtc_initial_delay_steps <= 25:
@@ -261,12 +283,10 @@ class DeploymentSettings:
         if model["input_views"] is None:
             raise ValueError("请选择三路或四路图像输入后核对配置")
         if self.task_mode != "none":
-            if self.mode == "serial" or model["profile"] != "full-delta" or self.rounds != 0:
-                raise ValueError("分阶段任务要求 Full Delta、RTC 类执行模式和连续轮数0")
             if not (repo / "deploy/fr3_sharpa_runtime/task_execution.py").is_file():
                 raise ValueError("所选仓库缺少番茄任务执行接口")
         if self.mode not in model["supported_modes"]:
-            raise ValueError("该模型不支持所选推理模式；请按识别结果选择RTC、Paper RTC、Train RTC或Train Paper RTC；LoRA仅支持普通串行")
+            raise ValueError("该模型不支持所选推理模式；请按识别结果选择RTC、Paper RTC、Train RTC或Train Paper RTC")
         if model["paper_algorithm"] and not (repo / "deploy/fr3_sharpa_runtime/paper_model.py").is_file():
             raise ValueError("所选仓库尚未同步Paper权重适配，请更新该分支")
         shared = "deploy/fr3_sharpa_runtime/"
@@ -274,7 +294,8 @@ class DeploymentSettings:
             raise ValueError("所选部署目录未接入启动前相机闸门；请同步该分支后再使用本控制台")
         service, runtime = shared + "serve.sh", shared + "runtime.sh"
         service_args, runtime_args = [], []
-        port = {"full": 18765, "lora": 18766, "full-delta": 18767}[model["profile"]]
+        from deploy.fr3_sharpa_runtime.model_profiles import get_model_profile
+        port = get_model_profile(model["profile"]).default_port
         description = f"预测50，执行前{self.steps}，再观测推理"
         if self.mode in ("rtc", "paper-rtc", "train-rtc", "train-paper-rtc"):
             service_args = [{"paper-rtc": "--enable-paper-rtc", "train-rtc": "--enable-train-rtc", "train-paper-rtc": "--enable-train-paper-rtc", "rtc": "--enable-rtc"}[self.mode]]

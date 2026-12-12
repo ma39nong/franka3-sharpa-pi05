@@ -67,9 +67,10 @@ def checkpoint_contract():
         "delta_dimensions": list(range(7)) + list(range(29, 36)) if config.MODEL_PROFILE.extra_delta_transform else [],
         "paligemma_variant": config.MODEL_PROFILE.paligemma_variant,
         "action_expert_variant": config.MODEL_PROFILE.action_expert_variant,
-        "lora_recipe": ({"vlm_rank": 16, "vlm_alpha": 16, "expert_rank": 32, "expert_alpha": 32,
+        "lora_recipe": ({"vlm_rank": config.MODEL_PROFILE.vlm_rank, "vlm_alpha": config.MODEL_PROFILE.vlm_rank,
+                         "expert_rank": config.MODEL_PROFILE.expert_rank, "expert_alpha": config.MODEL_PROFILE.expert_rank,
                          "rank_source": "configured recipe; global shapes checked at model load"}
-                        if config.MODEL_PROFILE.name == "lora" else None), "action_dim": config.ACTION_DIM,
+                        if config.MODEL_PROFILE.vlm_rank else None), "action_dim": config.ACTION_DIM,
         "action_horizon": config.ACTION_HORIZON, "action_hz": config.ACTION_HZ,
         "action_representation": "absolute_joint_position",
         "action_order": config.ACTION_ORDER,

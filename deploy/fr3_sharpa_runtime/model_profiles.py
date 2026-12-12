@@ -18,12 +18,16 @@ class ModelProfile:
         return "lora" if self.vlm_rank is not None else "full"
 
     @property
+    def supports_rtc(self):
+        return self.name in ("full", "full-delta", "vlm-lora-delta")
+
+    @property
     def training_action_supervision(self):
         return "delta_arm_joint_target_absolute_hand" if self.extra_delta_transform else "absolute"
 
     @property
     def env_prefix(self):
-        return {"full": "SHARPA", "lora": "SHARPA_LORA", "full-delta": "SHARPA_FULL_DELTA"}[self.name]
+        return {"full": "SHARPA", "lora": "SHARPA_LORA", "full-delta": "SHARPA_FULL_DELTA", "vlm-lora-delta": "SHARPA_VLM_LORA_DELTA"}[self.name]
 
     @property
     def checkpoint_env(self):
@@ -47,7 +51,7 @@ class ModelProfile:
 
     @property
     def trace_subdir(self):
-        folder = {"full": "fr3_sharpa_runtime", "lora": "fr3_sharpa_lora", "full-delta": "fr3_sharpa_full_delta"}[self.name]
+        folder = {"full": "fr3_sharpa_runtime", "lora": "fr3_sharpa_lora", "full-delta": "fr3_sharpa_full_delta", "vlm-lora-delta": "fr3_sharpa_vlm_lora_delta"}[self.name]
         return f".local/state/{folder}/execution_traces"
 
 
@@ -56,6 +60,8 @@ MODEL_PROFILES = {
                          "gemma_2b", "gemma_300m", 18765),
     "lora": ModelProfile("lora", "pi05_fr3_sharpa_lora_absolute_30hz_deploy",
                          "gemma_2b_lora", "gemma_300m_lora", 18766, 16, 32),
+    "vlm-lora-delta": ModelProfile("vlm-lora-delta", "pi05_fr3_sharpa_vlm_lora_delta_30hz_deploy",
+                                   "gemma_2b_lora", "gemma_300m", 18768, vlm_rank=16, extra_delta_transform=True),
     "full-delta": ModelProfile("full-delta", "pi05_fr3_sharpa_1016_2_fullft_delta_30hz_deploy",
                                "gemma_2b", "gemma_300m", 18767, extra_delta_transform=True),
 }
@@ -85,7 +91,7 @@ def validate_parameter_layout(entries, profile):
         if "llm" in names:
             paths.add(names[names.index("llm") + 1:])
     required = set()
-    for suffix in ("", "_1"):
+    for suffix in (("", "_1") if profile.expert_rank else ("",)):
         for site in ("q_einsum", "kv_einsum", "attn_vec_einsum"):
             for factor in ("lora_a", "lora_b"):
                 required.add(("layers", "attn", site + suffix, factor, "value"))
@@ -97,7 +103,7 @@ def validate_parameter_layout(entries, profile):
         raise ValueError(f"Unsupported LoRA adapter sites: {unexpected}")
     missing = sorted(required - paths)
     if missing:
-        raise ValueError(f"LoRA profile requires complete VLM and Action Expert adapter branches; missing={missing}")
+        raise ValueError(f"{profile.name} requires complete configured adapter branches; missing={missing}")
 
 
 def registry_metadata():
