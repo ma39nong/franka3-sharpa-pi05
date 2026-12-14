@@ -173,3 +173,4 @@ cython_debug/
 # Local test directories (keep files locally, exclude from version control).
 test/
 tests/
+Log/
