@@ -109,7 +109,8 @@ def execute_dagger(args):
             policy_control_hz=30,human_control_hz=100,
             policy_candidate=dict(enabled=True,topic='/recording/policy_candidate',
                 schema='sharpa.policy_candidate.v1',sample_rate_hz=30,unit='rad',basis='absolute',
-                executed=False,semantics='software_target_before_hardware_output'),
+                executed=False,semantics='software_target_before_hardware_output',
+                shadow_use_rtc_prefix=False,records_action_chunk_on_new_prediction=True),
             policy_resume=dict(candidate_online_handoff=True,max_observation_age_ms=240,
                 bridge_steps=[6,12],fallback='fresh_prediction_then_original_entry'),
             gello_config_sha256=hashlib.sha256((run.GELLO_REPO/'config/modes/gello.yaml').read_bytes()).hexdigest()))
@@ -302,7 +303,17 @@ def execute_dagger(args):
                     try:
                         prediction = pending_shadow.result()
                         if usable:
-                            candidate.request('install', actions=prediction['result'][1].tolist(),
+                            shadow_actions = prediction['result'][1].tolist()
+                            emit(event='shadow_prediction_installed', generation=generation,
+                                 intervention_id=pending_shadow.candidate_key[0],
+                                 stage=pending_shadow.candidate_key[1],
+                                 prompt=pending_shadow.candidate_key[2],
+                                 captured_monotonic_ns=prediction['captured'],
+                                 completed_monotonic_ns=prediction['completed_monotonic_ns'],
+                                 query=prediction['query'],
+                                 observation_state=prediction['observation_state'],
+                                 actions=shadow_actions)
+                            candidate.request('install', actions=shadow_actions,
                                 receipt=prediction['receipt'],state=prediction['observation_state'],
                                 query=prediction['query'],epoch=pending_shadow.candidate_epoch)
                             if mode=='RESUMING':

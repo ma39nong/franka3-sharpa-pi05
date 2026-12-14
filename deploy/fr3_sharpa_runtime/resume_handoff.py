@@ -9,6 +9,7 @@ from .stage_handoff import StageTimeline, BlendCurve, BRIDGE_STEPS
 from .sdk_direct import scaled_action_frames
 
 DT = 1 / 30
+DIRECT_ENTRY_TOLERANCE_RAD = 0.005
 
 
 class ResumeRejected(ValueError):
@@ -120,9 +121,19 @@ def prepare_resume(snapshot, expected, previous, now, *, prepare, validate, step
             raise ResumeRejected('unsupported serial candidate curve')
         source = SerialCurve(actions,data['anchor'],expected['speed_scale'],expected['execute_steps'])
         end = source.end
+    try:
+        entry_target = source.sample(now)
+    except (ValueError, TimeoutError) as error:
+        raise ResumeRejected(str(error)) from error
+    entry_diff = np.abs(entry_target - previous)
+    entry_max_diff = float(entry_diff.max())
+    entry_arm_max_diff = float(np.r_[entry_diff[:7], entry_diff[29:36]].max())
+    entry_hand_max_diff = float(np.r_[entry_diff[7:29], entry_diff[36:]].max())
+    candidates = ((0, *range(BRIDGE_STEPS, 13)) if entry_max_diff <= DIRECT_ENTRY_TOLERANCE_RAD
+                  else (*range(BRIDGE_STEPS, 13), 0))
     rejection = 'no bounded entry fits the remaining candidate'
     chosen = None
-    for count in (0,*range(BRIDGE_STEPS,13)):
+    for count in candidates:
         # At least the splice endpoint must exist; blends also validate the
         # first following command rather than hand over at an exhausted tail.
         following = bool(count) or expected['mode']=='rtc'
@@ -155,6 +166,8 @@ def prepare_resume(snapshot, expected, previous, now, *, prepare, validate, step
         timeline = None
     metrics = dict(query_id=query['query_id'],candidate_epoch=snapshot.get('candidate_epoch'),
         observation_age_ms=(now-captured/1e9)*1000,bridge_steps=chosen,bridge_duration_s=chosen*DT,
-        remaining_s=end-now,reanchored=bool(snapshot.get('reanchored')),source_kind=data['kind'])
+        remaining_s=end-now,reanchored=bool(snapshot.get('reanchored')),source_kind=data['kind'],
+        entry_max_diff_rad=entry_max_diff,entry_arm_max_diff_rad=entry_arm_max_diff,
+        entry_hand_max_diff_rad=entry_hand_max_diff)
     return dict(timeline=timeline,frames=frames,bridge_steps=chosen,metrics=metrics,
                 clipping=clipping,captured=captured)

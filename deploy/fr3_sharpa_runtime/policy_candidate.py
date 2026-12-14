@@ -72,6 +72,7 @@ class CandidatePlan:
         self.started = 0.
         self.authority = {}
         self.native_actions = None
+        self.observation_state = None
 
     def enter(self, authority, seed, now):
         from .rtc_stream import RTCTimeline
@@ -80,6 +81,7 @@ class CandidatePlan:
         self.authority = dict(authority)
         self.curve = self.frames = self.rtc = None
         self.native_actions = None
+        self.observation_state = None
         self.query = dict(seed.get('query') or {})
         self.pending, self.error, self.retry_at = False, None, 0.
         self.inference_error = None
@@ -105,6 +107,7 @@ class CandidatePlan:
         self.active = False
         self.epoch += 1
         self.pending = False
+        self.observation_state = None
 
     def sample(self, now):
         if self.error:
@@ -141,14 +144,20 @@ class CandidatePlan:
         if not priority and self.config['mode'] == 'serial' and self.frames is not None:
             if self.frame_index + int(max(0, now-self.started)*30) < len(self.frames):
                 return None
-        if self.config['mode'] == 'rtc' and self.rtc is not None:
-            try:
-                if not priority and self.rtc.phase(now)-self.rtc.skipped < self.config['execute_steps']:
+        if self.config['mode'] == 'rtc':
+            if self.rtc is not None:
+                try:
+                    if not priority and self.rtc.phase(now)-self.rtc.skipped < self.config['execute_steps']:
+                        return None
+                    if self.config.get('shadow_use_rtc_prefix', False):
+                        context = self.rtc.snapshot(now, **settings)
+                        context['previous_actions'] = context['previous_actions'].tolist()
+                except (ValueError, TimeoutError):
+                    self.curve = self.rtc = None
+            elif not priority and self.frames is not None:
+                # Pace fresh observation-grounded shadow queries while bridging.
+                if (now - self.started) * 30 < self.config['execute_steps']:
                     return None
-                context = self.rtc.snapshot(now, **settings)
-                context['previous_actions'] = context['previous_actions'].tolist()
-            except (ValueError, TimeoutError):
-                self.curve = self.rtc = None
         self.pending = True
         return dict(epoch=self.epoch, context=context, anchor_monotonic_s=now if context else None)
 
@@ -225,6 +234,7 @@ class CandidatePlan:
             self.rtc_actions = actions if self.config['mode']=='rtc' else None
         self.query = dict(query)
         self.native_actions = actions.copy()
+        self.observation_state = np.asarray(state, dtype=np.float32).copy()
         self.pending, self.error = False, None
         self.inference_error = None
         self.retry_at = 0.
@@ -247,11 +257,14 @@ class CandidatePlan:
         query_id = self.query.get('query_id')
         new_prediction = query_id is not None and query_id != self.last_sample_query and phase != 'waiting_prediction'
         self.last_sample_query = query_id
+        include_chunk = new_prediction and self.native_actions is not None
         return dict(schema=SCHEMA, event_type='policy_candidate', phase='instant',
             stamp_ns=stamp_ns, sampled_monotonic_ns=int(now*1e9),
             run_id=self.authority['run_id'], control_intervention_id=self.authority.get('intervention_id'),
             mode=self.config['mode'], trajectory_phase=phase, valid=target is not None,
             executed=False, candidate=None if target is None else target.tolist(),
+            actions_chunk=self.native_actions.tolist() if include_chunk else None,
+            observation_state=self.observation_state.tolist() if include_chunk and self.observation_state is not None else None,
             stage=self.authority.get('stage'), prompt=self.authority.get('prompt'),
             model_version=self.config['model_version'], query=self.query, error=error,
             inference_error=self.inference_error, candidate_epoch=self.epoch,
