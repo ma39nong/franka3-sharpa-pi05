@@ -145,6 +145,12 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 <p class="muted">Space 踏板切换双侧接管／恢复策略；L 踏板开始当前阶段，再踩一次停止执行。A 踏板切换左侧跟随／保持，C 踏板切换右侧跟随／保持。未开始跟随的一侧保持使能并持续保持原目标。恢复策略前自动停止跟随并等待保持确认。请让部署页面获得焦点，编辑输入框或弹窗打开时踏板停用，长踩只触发一次。</p><div id="daggerError" class="error" role="alert"></div>
 <div class="actions"><button id="editDaggerAnnotation" onclick="editDaggerAnnotation()" disabled>查看／修改最近一次评价</button></div>
 <p id="qualityEvidence" class="notice" role="status">等待录制收尾。</p>
+<details id="daggerAudit" hidden>
+<summary id="auditTitle">DAgger 离线验收</summary>
+<label>录制记录<select id="auditRun" onchange="renderAudit()"></select></label>
+<p class="notice" id="auditText" style="white-space:pre-wrap;overflow-wrap:anywhere"></p>
+<p class="muted">仅提示，不影响评级。频率按同次接管的推理完成间隔计算。长间隔仅供排查，完整时间点见独立报告。</p>
+</details>
 <p class="muted">评级独立于执行结果和录制完整性。DAgger 按评级归档本轮样本到等级/episodeXX，D 保留数据；评级不表示已通过训练数据校验。后台导出完成后移动。</p><div id="qualityError" class="error" role="alert"></div>
 </section>
 </div>
@@ -734,6 +740,20 @@ function daggerAnnotationValue(){
  return {outcome:null,failure_code:null,
  segments:Array.from($('annotationInterventions').querySelectorAll('select')).map(i=>({intervention_id:Number(i.dataset.interventionId),failure_code:i.value}))};
 }
+function renderAudit(){
+ const rows=qualityRows.filter(r=>r.offline_audit);
+ $('daggerAudit').hidden=!rows.length;
+ if(!rows.length)return;
+ const select=$('auditRun');
+ const ids=JSON.stringify(rows.map(r=>r.run_id));
+ if(select.dataset.ids!==ids){
+  select.dataset.ids=ids;
+  select.replaceChildren(...rows.map(r=>new Option(r.archive?.episode||r.directory,r.run_id)));
+ }
+ const audit=(rows.find(r=>r.run_id===select.value)||rows[0]).offline_audit;
+ $('auditTitle').textContent='DAgger 离线验收 · '+audit.status;
+ $('auditText').textContent=[audit.text,audit.path].filter(Boolean).join(String.fromCharCode(10));
+}
 function renderRecordingQuality(){
  const r=selectedRecording();
  $('editDaggerAnnotation').disabled=qualityBusy||!r?.can_rate||!r?.archive;
@@ -754,7 +774,7 @@ async function refreshRecordings(force=false){
  try{
   const rows=await api('recordings',{output});if(output!==$('output').value)return;
   rows.sort((a,b)=>(b.execution.ended_unix_ns||0)-(a.execution.ended_unix_ns||0));
-  qualityRows=rows;qualityOutput=output;
+  qualityRows=rows;qualityOutput=output;renderAudit();
   if(qualityReview?.output===output&&!qualityReview.row.grade){
    const updated=rows.find(r=>r.run_id===qualityReview.row.run_id);
    if(updated?.grade&&updated.revision>qualityReview.row.revision){
@@ -1062,6 +1082,9 @@ def server_for(root, *, port=8766, dagger_hand_control='absolute'):
                 elif self.path == "/api/recordings":
                     from .quality import list_recordings
                     result = list_recordings(data["output"])
+                    from .dagger_audit import summary as audit_summary
+                    for row in result:
+                        row["offline_audit"] = audit_summary(row["directory"])
                 elif self.path == '/api/storage-save':
                     result = controller.storage.save(data)
                 elif self.path == '/api/storage-run':

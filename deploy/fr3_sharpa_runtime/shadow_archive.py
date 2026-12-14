@@ -15,6 +15,7 @@ class ShadowArchive:
     def __init__(self, directory, run_id):
         self.path = directory / self.filename
         self.run_id = run_id
+        self.completions = []
         self.queue = queue.SimpleQueue()
         self.thread = threading.Thread(target=self._write, name="dagger-shadow-archive", daemon=True)
         self.thread.start()
@@ -23,6 +24,11 @@ class ShadowArchive:
         """Runs on the prediction thread. Snapshot before the future becomes usable."""
         prediction = infer(ticket, generation, context, shadow=True)
         intervention_id, stage, prompt = key
+        # Independent of writer success. Only the prediction worker appends.
+        query = prediction["query"]
+        self.completions.append((intervention_id, query["query_id"],
+                                 query.get("inference_started_monotonic_ns"),
+                                 prediction["completed_monotonic_ns"]))
         self.queue.put(
             {
                 "schema": self.schema,
@@ -74,3 +80,9 @@ class ShadowArchive:
         """Only called after the prediction worker has finished submitting results."""
         self.queue.put(None)
         self.thread.join()
+        try:
+            from deploy.fr3_sharpa_control.recording import write_json
+            write_json(self.path.with_name("shadow_completions.json"),
+                       dict(run_id=self.run_id, completions=self.completions))
+        except Exception as error:
+            stderr(f"Shadow completion statistics unavailable: {error}")

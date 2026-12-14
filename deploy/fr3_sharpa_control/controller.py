@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -968,6 +969,12 @@ class DeploymentController:
                            recorder_closed=self.recorder is None or self.recorder.poll() is not None)
                 except Exception as error:
                     failure = f"{failure or ''} 评级记录保存失败：{error}；原始bag保留"
+                try:
+                    from .dagger_audit import start
+                    start(directory, env["SHARPA_RECORD_FORMAT"],
+                          self.recorder is None or self.recorder.poll() is not None, env)
+                except Exception as error:
+                    print(f"DAgger 离线验收启动失败 {error}", file=sys.stderr)
             self.update("failed" if failure else "finished" if operator_finished else "stopped" if self.cancel.is_set() else "finished",
                         failure or ("人工停止，执行、失能确认和硬件清理已完成；本次运行正常结束" if operator_finished
                                     else "执行、失能确认和硬件清理已完成；可重新选择Home/Current启动"), running=False)
