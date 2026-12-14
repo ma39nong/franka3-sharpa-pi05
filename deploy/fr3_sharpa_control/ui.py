@@ -16,6 +16,18 @@ from deploy.fr3_sharpa_runtime.config import DEFAULT_PROMPT
 from .agent_settings import AGENT_PROVIDERS, AgentSettings
 from deploy.fr3_sharpa_runtime.task_stages import catalog
 from dataclasses import asdict
+from .camera_preview import CameraPreview
+
+
+class PreviewHTTPServer(ThreadingHTTPServer):
+    def shutdown(self):
+        self.camera_preview.close()
+        super().shutdown()
+
+    def server_close(self):
+        if hasattr(self, 'camera_preview'):
+            self.camera_preview.close()
+        super().server_close()
 
 HTML = """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sharpa 部署控制台</title><style>
@@ -24,6 +36,7 @@ header{background:white;color:#123a56;border-bottom:1px solid #dae3e9;padding:6p
 .brand{flex:1;min-width:0}.brand-logo{display:block;width:260px;max-width:100%;height:72px;background:#123a56;-webkit-mask:url('/assets/liqing-logo.png') center/contain no-repeat;mask:url('/assets/liqing-logo.png') center/contain no-repeat}
 
 main{width:100%;padding:18px 20px 14px}.dashboard-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-bottom:16px;align-items:stretch}
+.camera-preview{margin:0 0 16px}.camera-preview>summary{font-size:17px}.camera-preview-note{margin:8px 0}.camera-preview-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.camera-preview-cell{min-width:0;margin:0}.camera-preview-cell figcaption{text-align:center;margin:0 0 6px;font-weight:600}.camera-preview-frame{position:relative;width:100%;aspect-ratio:4/3;overflow:hidden;border-radius:6px;background:#132b38}.camera-preview-frame img{display:block;width:100%;height:100%;object-fit:contain}.camera-preview-wait{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:6px;color:#c7d6df;font-size:12px;overflow-wrap:anywhere}
 .card{min-width:0;background:white;border:1px solid #dae3e9;border-radius:10px;padding:18px}h2{font-size:17px;margin:0 0 14px}label{display:block;margin-top:11px;font-weight:600}input,select,textarea{width:100%;min-width:0;padding:9px;border:1px solid #b9c8d2;border-radius:6px;background:white;font:inherit;color:inherit}
 input[type=checkbox]{width:auto}.depth-options{display:flex;gap:18px;align-items:center}.depth-options label{display:flex;align-items:center;gap:5px}.row{display:flex;gap:10px;align-items:end}.row>*{flex:1;min-width:0}.path{display:flex;gap:6px}.path input{min-width:0}.path button{flex:0 0 auto}
 button{border:0;border-radius:6px;padding:9px 12px;background:#dfe9ee;color:#17394a;font:600 13px system-ui;cursor:pointer;white-space:nowrap}button.primary{background:#087b75;color:white}button.stop{background:#b63f37;color:white}button:disabled{opacity:.45;cursor:not-allowed}
@@ -70,6 +83,16 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 <div id="cropStatus" class="notice">局部图：等待四路模型启动及新观测</div><img id="cropPreview" style="display:none;width:100%;max-width:672px" alt="当前原图框与第四路模型输入">
 
 </article></section>
+<details class="card camera-preview" id="cameraPreviewPanel">
+<summary>实时相机预览</summary>
+<p class="muted camera-preview-note">只读已运行的相机流 · 最高 30 Hz · 收起暂停预览，不关闭相机</p>
+<div class="camera-preview-grid">
+<figure class="camera-preview-cell"><figcaption>左腕 · cam2</figcaption><div class="camera-preview-frame"><img id="cameraPreview2" alt="左腕相机实时画面" hidden><span id="cameraPreviewWait2" class="camera-preview-wait" role="status">等待相机</span></div></figure>
+<figure class="camera-preview-cell"><figcaption>头部 · cam0</figcaption><div class="camera-preview-frame"><img id="cameraPreview0" alt="头部相机实时画面" hidden><span id="cameraPreviewWait0" class="camera-preview-wait" role="status">等待相机</span></div></figure>
+<figure class="camera-preview-cell"><figcaption>右腕 · cam1</figcaption><div class="camera-preview-frame"><img id="cameraPreview1" alt="右腕相机实时画面" hidden><span id="cameraPreviewWait1" class="camera-preview-wait" role="status">等待相机</span></div></figure>
+</div>
+<p id="cameraPreviewError" class="error" role="status"></p>
+</details>
 <div class="task-layout" id="taskLayout">
 <section class="card" id="taskPanel" aria-label="番茄采摘任务状态机"><h2>番茄采摘任务状态机</h2>
 <p class="muted" id="taskInstructions">执行端就绪后，点击「开始当前阶段」。</p>
@@ -183,6 +206,86 @@ pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monosp
 <script>
 let token='', approved=null, approvedPlan=null, approvedModelKey=null, busy=false, executionActive=false, executionStarting=false, pickerTarget='', pickerFile=false, repoModes=['serial','rtc'], modelModes=null, previousMode='serial', repoTimer=null;
 const $=id=>document.getElementById(id);
+// Preview lifetime is independent of configuration, pedals, execution and recording.
+const previewCameras=[2,0,1];
+let cameraPreviewActive=false,cameraPreviewTimer=null,cameraPreviewEpoch=0,cameraPreviewFetch=null,cameraPreviewRetry=0,cameraPreviewStream=null;
+const cameraPreviewUrls=new Map();
+function disconnectCameraImages(){
+ cameraPreviewStream?.abort();cameraPreviewStream=null;
+ for(const camera of previewCameras){
+  const image=$('cameraPreview'+camera);image.removeAttribute('src');image.hidden=true;
+  if(cameraPreviewUrls.has(camera))URL.revokeObjectURL(cameraPreviewUrls.get(camera));
+  $('cameraPreviewWait'+camera).hidden=false;
+ }
+ cameraPreviewUrls.clear();
+}
+async function connectCameraImages(){
+ const abort=new AbortController();cameraPreviewStream=abort;
+ cameraPreviewRetry=Date.now()+4000;
+ try{
+  const response=await fetch('/api/camera-preview',{cache:'no-store',signal:abort.signal});
+  if(!response.ok){const data=await response.json();throw Error(data.error||'无法连接相机预览')}
+  const reader=response.body.getReader(),decoder=new TextDecoder();let buffer=new Uint8Array(0);
+  while(!abort.signal.aborted){
+   const {value,done}=await reader.read();if(done)break;
+   const joined=new Uint8Array(buffer.length+value.length);joined.set(buffer);joined.set(value,buffer.length);buffer=joined;
+   while(buffer.length){
+    let end=-1;
+    for(let i=0;i+3<buffer.length;i++)if(buffer[i]===13&&buffer[i+1]===10&&buffer[i+2]===13&&buffer[i+3]===10){end=i;break}
+    if(end<0){if(buffer.length>1024)throw Error('预览帧头过大');break}
+    const header=decoder.decode(buffer.subarray(0,end));
+    const size=Number(header.match(/Content-Length: ([0-9]+)/i)?.[1]),camera=Number(header.match(/X-Camera: ([0-9]+)/i)?.[1]);
+    if(!Number.isInteger(size)||size<1||size>131072||!previewCameras.includes(camera))throw Error('无效预览帧');
+    const start=end+4,total=start+size+2;if(buffer.length<total)break;
+    if(abort.signal.aborted)return;
+    const url=URL.createObjectURL(new Blob([buffer.slice(start,start+size)],{type:'image/jpeg'}));
+    const previous=cameraPreviewUrls.get(camera);cameraPreviewUrls.set(camera,url);$('cameraPreview'+camera).src=url;
+    if(previous)URL.revokeObjectURL(previous);
+    buffer=buffer.slice(total);
+   }
+  }
+ }catch(error){
+  if(!abort.signal.aborted&&cameraPreviewActive)$('cameraPreviewError').textContent='预览暂不可用：'+error.message;
+ }finally{
+  abort.abort();
+  if(cameraPreviewStream===abort)cameraPreviewStream=null;
+ }
+}
+async function pollCameraPreview(epoch){
+ if(!cameraPreviewActive||epoch!==cameraPreviewEpoch)return;
+ const abort=new AbortController();cameraPreviewFetch=abort;
+ const deadline=setTimeout(()=>abort.abort(),3000);
+ try{
+  const response=await fetch('/api/camera-preview-status',{cache:'no-store',signal:abort.signal});
+  if(!response.ok)throw Error('无法读取相机预览状态');
+  const status=await response.json();
+  if(!cameraPreviewActive||epoch!==cameraPreviewEpoch)return;
+  $('cameraPreviewError').textContent=status.error||'';
+  for(const camera of previewCameras){
+   const info=status.cameras?.[camera],ready=!!info?.ready;
+   $('cameraPreview'+camera).hidden=!ready;
+   const wait=$('cameraPreviewWait'+camera);wait.hidden=ready;
+   wait.textContent=info?.error|| (info?.age_s!=null?'等待新图像':'等待相机');
+  }
+  if((!status.running||!cameraPreviewStream)&&Date.now()>=cameraPreviewRetry){disconnectCameraImages();void connectCameraImages()}
+ }catch(error){
+  if(cameraPreviewActive&&epoch===cameraPreviewEpoch)$('cameraPreviewError').textContent='预览暂不可用：'+error.message;
+ }finally{
+  clearTimeout(deadline);if(cameraPreviewFetch===abort)cameraPreviewFetch=null;
+  if(cameraPreviewActive&&epoch===cameraPreviewEpoch)cameraPreviewTimer=setTimeout(()=>pollCameraPreview(epoch),1000);
+ }
+}
+function syncCameraPreview(){
+ const active=$('cameraPreviewPanel').open&&!document.hidden;
+ if(active===cameraPreviewActive)return;
+ cameraPreviewActive=active;const epoch=++cameraPreviewEpoch;
+ clearTimeout(cameraPreviewTimer);cameraPreviewFetch?.abort();disconnectCameraImages();
+ if(active){$('cameraPreviewError').textContent='';void connectCameraImages();cameraPreviewTimer=setTimeout(()=>pollCameraPreview(epoch),350)}
+}
+$('cameraPreviewPanel').addEventListener('toggle',syncCameraPreview);
+document.addEventListener('visibilitychange',syncCameraPreview);
+window.addEventListener('pagehide',()=>{cameraPreviewActive=false;++cameraPreviewEpoch;clearTimeout(cameraPreviewTimer);cameraPreviewFetch?.abort();disconnectCameraImages()});
+window.addEventListener('pageshow',syncCameraPreview);
 const fields=['repository','checkpoint','mode','initialization','speed','steps','rounds','record','output','training_record','train_rtc_max_delay','model_type','rtc_initial_delay_steps','task_mode','initial_stage','recovery_confirmed','crop_locator','prompt','image_input','dagger','dagger_output','dagger_recording_format','dagger_head_depth','dagger_wrist_depth','dagger_tactile','dagger_round','dagger_scenario_tag','dagger_max_duration_s','dagger_success_criteria'];
 function config(){let c={};for(let f of fields)c[f]=['record','recovery_confirmed','dagger','dagger_head_depth','dagger_wrist_depth','dagger_tactile'].includes(f)?$(f).checked:['dagger_round','dagger_max_duration_s'].includes(f)?($(f).value.trim()===''?null:Number($(f).value)):['steps','rounds','train_rtc_max_delay','rtc_initial_delay_steps'].includes(f)?Number($(f).value):$(f).value;return c}
 function daggerChanged(){if($('dagger').checked)$('record').checked=true;invalidate()}
@@ -816,6 +919,7 @@ function choosePath(path){$(pickerTarget).value=path;$('picker').close();invalid
 
 def server_for(root, *, port=8766, dagger_hand_control='absolute'):
     controller = DeploymentController(root, dagger_hand_control=dagger_hand_control)
+    camera_preview = CameraPreview(root)
     controller.storage.start_monitor()
     token = secrets.token_urlsafe(32)
     defaults = {"repository": str(root), "output": str(desktop() / "Sharpa部署记录"), "steps": 15, "rounds": 0, "task_mode": "none", "initial_stage": "pickup_1", "prompt": DEFAULT_PROMPT, "image_input": "auto",
@@ -878,6 +982,10 @@ def server_for(root, *, port=8766, dagger_hand_control='absolute'):
                     self.send(200, {"defaults": defaults, "ui_preferences": dict(controller.ui_preferences), "task_setup_defaults": task_setup_defaults, "token": token, "task_catalogs": {p: catalog(p) for p in ("tomato-b", "tomato-in-hand119")}, "agent_defaults": {**controller.agent.settings, "profile": "workstation"}, "agent_presets": {name: asdict(AgentSettings.parse({"provider": name, "profile": "workstation"}, root)) for name in AGENT_PROVIDERS}})
                 elif parsed.path == "/api/task-status":
                     self.send(200, controller.task_status())
+                elif parsed.path == '/api/camera-preview-status':
+                    self.send(200, camera_preview.status())
+                elif parsed.path == '/api/camera-preview':
+                    camera_preview.stream(self)
                 elif parsed.path == "/api/crop-preview":
                     if not controller.plan or not controller.plan["model"].get("crop_locator"):
                         self.send(404, {"error": "No active crop model"})
@@ -980,8 +1088,9 @@ def server_for(root, *, port=8766, dagger_hand_control='absolute'):
                 logging.getLogger(__name__).exception('GUI POST failed: %s', urlparse(self.path).path)
                 self.send(400, {"error": str(error)})
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = PreviewHTTPServer(("127.0.0.1", port), Handler)
     server.controller = controller
+    server.camera_preview = camera_preview
     return server
 
 
@@ -1009,6 +1118,7 @@ def main():
         closing.set()
         server.controller.storage.stop.set()
         def finish():
+            server.camera_preview.close()
             server.controller.agent.stop()
             if server.controller.agent.thread:
                 server.controller.agent.thread.join(timeout=12)
