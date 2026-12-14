@@ -19,7 +19,7 @@ class ModelProfile:
 
     @property
     def supports_rtc(self):
-        return self.name in ("full", "full-delta", "vlm-lora-delta")
+        return self.name in ("full", "full-delta", "vlm-lora-delta", "lora-delta")
 
     @property
     def training_action_supervision(self):
@@ -27,7 +27,7 @@ class ModelProfile:
 
     @property
     def env_prefix(self):
-        return {"full": "SHARPA", "lora": "SHARPA_LORA", "full-delta": "SHARPA_FULL_DELTA", "vlm-lora-delta": "SHARPA_VLM_LORA_DELTA"}[self.name]
+        return {"full": "SHARPA", "lora": "SHARPA_LORA", "full-delta": "SHARPA_FULL_DELTA", "lora-delta": "SHARPA_LORA_DELTA", "vlm-lora-delta": "SHARPA_VLM_LORA_DELTA"}[self.name]
 
     @property
     def checkpoint_env(self):
@@ -51,11 +51,14 @@ class ModelProfile:
 
     @property
     def trace_subdir(self):
-        folder = {"full": "fr3_sharpa_runtime", "lora": "fr3_sharpa_lora", "full-delta": "fr3_sharpa_full_delta", "vlm-lora-delta": "fr3_sharpa_vlm_lora_delta"}[self.name]
+        folder = {"full": "fr3_sharpa_runtime", "lora": "fr3_sharpa_lora", "full-delta": "fr3_sharpa_full_delta", "lora-delta": "fr3_sharpa_lora_delta", "vlm-lora-delta": "fr3_sharpa_vlm_lora_delta"}[self.name]
         return f".local/state/{folder}/execution_traces"
 
 
 MODEL_PROFILES = {
+    "lora-delta": ModelProfile("lora-delta", "pi05_fr3_sharpa_recap_lora_delta_30hz_deploy",
+                               "gemma_2b_lora", "gemma_300m_lora", 18769,
+                               vlm_rank=16, expert_rank=32, extra_delta_transform=True),
     "full": ModelProfile("full", "pi05_fr3_sharpa_ab4_normal_rgb_fullft_absolute_30hz_deploy",
                          "gemma_2b", "gemma_300m", 18765),
     "lora": ModelProfile("lora", "pi05_fr3_sharpa_lora_absolute_30hz_deploy",

@@ -397,7 +397,7 @@ def run_preflight_only(args) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(epilog="Shell launcher options: --model {full,lora,full-delta,vlm-lora-delta}, --list-models")
+    parser = argparse.ArgumentParser(epilog="Shell launcher options: --model {full,lora,full-delta,lora-delta,vlm-lora-delta}, --list-models")
     parser.add_argument("--mode", choices=("dry-run", "ros-test", "preflight-only", "prepare", "execute", "handoff-verify", "check"), default="dry-run")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--check", action="store_true", help="Print model/execution settings without ROS, SDK or model loading")
@@ -456,6 +456,8 @@ def main() -> None:
     parser.add_argument("--execution-trace-dir", type=Path, default=config.EXECUTION_TRACE_DIR,
                         help="Directory for sdk_direct per-chunk JSON execution traces")
     args = parser.parse_args()
+    if config.MODEL_PROFILE.name == "lora-delta" and args.task_mode != "tomato-in-hand119":
+        parser.error("lora-delta requires --task-mode tomato-in-hand119")
     if args.task_mode != "none":
         from .task_stages import stage
         try:
@@ -487,8 +489,8 @@ def main() -> None:
         parser.error("--train-rtc requires --broker-mode rtc and excludes --paper-rtc")
     if args.paper_rtc and args.broker_mode != "rtc":
         parser.error("--paper-rtc requires --broker-mode rtc")
-    if (args.train_rtc or args.paper_rtc) and config.MODEL_PROFILE.name == "vlm-lora-delta":
-        parser.error("vlm-lora-delta supports ordinary RTC only")
+    if (args.train_rtc or args.paper_rtc) and config.MODEL_PROFILE.name in ("vlm-lora-delta", "lora-delta"):
+        parser.error("LoRA delta supports ordinary RTC only")
     if args.broker_mode == "rtc":
         from .rtc_stream import RTCSettings
         try:

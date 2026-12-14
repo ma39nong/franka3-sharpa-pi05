@@ -12,6 +12,7 @@ import sys
 from deploy.fr3_sharpa_runtime.config import DEFAULT_PROMPT
 
 KNOWN_STATS = {
+    "a623ccc815822fe086d66e8c2ce6f65d0f948189bb28ca49fb875506e95f5386": "delta",
     "91c0295eea14bd2f1004695dd13a30eb052a96a124cbd67f65d9732a90e1032b": "absolute",
     "4f760f029a44ea0c0e25d4001ccd74d7aeb0a925403d0a60e48bb03ed3a78551": "delta",
 }
@@ -70,7 +71,7 @@ def inspect_checkpoint(checkpoint, *, training_record="", semantics="auto", cach
         raise ValueError("训练 RTC 最大延迟必须为0..49整数")
     if image_input not in ("auto", "three", "four"):
         raise ValueError("图像输入请选择自动核对、三路或四路")
-    choices = {"auto": None, "full": "absolute", "full-delta": "delta", "lora": "absolute", "vlm-lora-delta": "delta",
+    choices = {"auto": None, "lora-delta": "delta", "full": "absolute", "full-delta": "delta", "lora": "absolute", "vlm-lora-delta": "delta",
                "paper-delta": "delta", "train-rtc-absolute": "absolute", "train-rtc-delta": "delta",
                "train-paper-rtc": "delta"}
     if model_type not in choices:
@@ -108,7 +109,8 @@ def inspect_checkpoint(checkpoint, *, training_record="", semantics="auto", cach
     if algorithm and lora:
         raise ValueError("Paper目前仅支持全量delta，不能套用LoRA")
     if manual:
-        if (model_type if model_type in ("lora", "vlm-lora-delta") else None) != adapter_profile:
+        expected_adapter = {"lora": "lora", "lora-delta": "lora", "vlm-lora-delta": "vlm-lora-delta"}
+        if expected_adapter.get(model_type) != adapter_profile:
             raise ValueError("手动模型类型与LoRA/全量参数结构不一致")
         if (model_type in ("paper-delta", "train-paper-rtc")) != bool(algorithm):
             raise ValueError("手动模型类型与Paper归一化/噪声资产不一致")
@@ -149,8 +151,16 @@ def inspect_checkpoint(checkpoint, *, training_record="", semantics="auto", cach
         raise ValueError("请填写训练 RTC 最大延迟（1..49）")
     if adapter_profile == "vlm-lora-delta" and (is_train or detected == "absolute"):
         raise ValueError("VLM LoRA＋动作专家全量配方要求双臂 Delta，支持普通串行和普通 RTC")
-    if adapter_profile == "lora" and (is_train or detected == "delta"):
-        raise ValueError("当前加载器支持 LoRA Absolute 串行部署")
+    if adapter_profile == "lora" and detected == "delta" and not is_train:
+        adapter_profile = "lora-delta"
+        found.update(image_input="four", task_mode="tomato-in-hand119")
+        if image_input == "three":
+            raise ValueError("lora-delta requires four views")
+        if task_mode != "tomato-in-hand119" and (manual or semantics != "auto"):
+            raise ValueError("lora-delta requires tomato-in-hand119")
+        task_mode = "tomato-in-hand119"
+    if adapter_profile == "lora" and is_train:
+        raise ValueError("LoRA 配方不支持 Train RTC")
     stats_sha, manifest_sha = fingerprint(stats), fingerprint(manifest)
     from deploy.fr3_sharpa_runtime.tomato_model import identify
     try:
@@ -282,6 +292,8 @@ class DeploymentSettings:
             raise ValueError(model["evidence"])
         if model["input_views"] is None:
             raise ValueError("请选择三路或四路图像输入后核对配置")
+        if model["profile"] == "lora-delta" and self.task_mode != "tomato-in-hand119":
+            raise ValueError("lora-delta requires tomato-in-hand119")
         if self.task_mode != "none":
             if not (repo / "deploy/fr3_sharpa_runtime/task_execution.py").is_file():
                 raise ValueError("所选仓库缺少番茄任务执行接口")

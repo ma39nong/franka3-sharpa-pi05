@@ -13,7 +13,7 @@ from .timing import TimedPolicy, timed_server_class
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(epilog="Shell launcher options: --model {full,lora,full-delta,vlm-lora-delta}, --list-models")
+    parser = argparse.ArgumentParser(epilog="Shell launcher options: --model {full,lora,full-delta,lora-delta,vlm-lora-delta}, --list-models")
     parser.add_argument("--port", type=int, default=config.POLICY_PORT)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--check-only", action="store_true", help="Check metadata/statistics without loading weights")
@@ -39,6 +39,12 @@ def main() -> None:
     from .model_loader import checkpoint_contract, build_config
 
     metadata = checkpoint_contract()
+    recap = None
+    if config.MODEL_PROFILE.name == "lora-delta":
+        from .recap import RecapPrompt, positive_enabled
+        from .task_stages import IN_HAND_PROMPTS
+        recap = RecapPrompt(positive_enabled(), IN_HAND_PROMPTS["pickup"])
+        metadata["recap_positive"] = recap.positive
     if args.enable_train_rtc and not metadata.get("train_rtc"):
         parser.error("Train RTC requires a matching training JSON with rtc_max_delay > 0")
     if args.enable_rtc and metadata.get("train_rtc") and not args.enable_train_rtc:
@@ -81,6 +87,9 @@ def main() -> None:
     print(f"Loading {config.MODEL_PROFILE.name} 58D model ({config.MODEL_PROFILE.training_action_supervision} supervision; absolute output)", flush=True)
     from .rtc_stream import canonical_prefix
     policy_options = {}
+    if recap:
+        from openpi import transforms
+        policy_options["repack_transforms"] = transforms.Group(inputs=[recap])
     if args.enable_train_rtc:
         from .train_rtc import TrainRTCPolicy
         policy_options["policy_class"] = TrainRTCPolicy
@@ -95,7 +104,7 @@ def main() -> None:
         ACTION_PROMPTS = IN_HAND_PROMPTS
     default_prompt = ACTION_PROMPTS["pickup"] if metadata.get("tomato_model") else config.DEFAULT_PROMPT
     policy = policy_config.create_trained_policy(
-        training, config.CHECKPOINT, norm_stats=stats, default_prompt=default_prompt,
+        training, config.CHECKPOINT, norm_stats=stats, default_prompt=None if recap else default_prompt,
         rtc_action_repack=canonical_prefix if args.enable_rtc else None, **policy_options)
     observation = {"observation/state": np.zeros(58, dtype=np.float32), "prompt": default_prompt}
     for key in ("observation/image", "observation/left_wrist_image", "observation/right_wrist_image"):
@@ -108,6 +117,9 @@ def main() -> None:
         cropper = InteractionCropper.from_environment(config.NORM_STATS)
         attach_cropper(policy, cropper)
         metadata["interaction_crop"] = crop_capabilities(metadata["tomato_model"], cropper.locator_sha256)
+    if recap:
+        # Exercise the missing-prompt path before checking explicit stage prompts.
+        observation.pop("prompt")
     result = policy.infer(observation)
     from .protocol import as_finite_action_chunk
     actions = as_finite_action_chunk(result["actions"])
@@ -116,7 +128,7 @@ def main() -> None:
         for label, prompt in ACTION_PROMPTS.items():
             sample = policy.infer({**observation, "prompt": prompt})
             actual = as_finite_action_chunk(sample["actions"])
-            prompt_checks[label] = {"prompt": prompt, "shape": list(actual.shape),
+            prompt_checks[label] = {"prompt": recap.format(prompt) if recap else prompt, "shape": list(actual.shape),
                                     "finite": bool(np.isfinite(actual).all()),
                                     "infer_ms": sample["policy_timing"]["infer_ms"]}
         metadata["tomato_prompt_smoke"] = prompt_checks
