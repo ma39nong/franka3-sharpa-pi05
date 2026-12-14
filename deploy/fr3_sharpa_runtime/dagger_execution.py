@@ -21,6 +21,8 @@ from .task_stages import stage
 from .stage_handoff import (HandoffObservationExpired, handoff_prediction_budget,
                             handoff_retry_budget)
 from .resume_handoff import prediction_snapshot
+from .shadow_archive import ShadowArchive
+from .shadow_stream import ShadowStream
 
 
 def record_shadow_prediction(emit, candidate, *, generation, intervention_id, stage, prompt, prediction, epoch):
@@ -53,18 +55,29 @@ def record_shadow_prediction(emit, candidate, *, generation, intervention_id, st
 
 
 def execute_dagger(args):
-    from . import run
-    from .shutdown import protect_disable_confirmation
     required=('SHARPA_RECORD_SOCKET','SHARPA_DAGGER_SOCKET','SHARPA_DAGGER_RUN_ID','SHARPA_DAGGER_DIRECTORY')
     if not all(os.environ.get(key) for key in required) or getattr(args,'sharpa_backend','sdk_direct') != 'sdk_direct':
         raise ValueError('DAgger需要控制台创建独立运行身份、录制器和SDK执行器')
+    archive = ShadowArchive(Path(os.environ['SHARPA_DAGGER_DIRECTORY']), os.environ['SHARPA_DAGGER_RUN_ID'])
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='dagger-prediction')
+    try:
+        return _execute_dagger(args, pool, archive)
+    finally:
+        # Hardware cleanup runs first. Drain even if the last future was never consumed.
+        pool.shutdown(wait=True, cancel_futures=True)
+        archive.close()
+
+
+def _execute_dagger(args, pool, archive):
+    from . import run
+    from .shutdown import protect_disable_confirmation
     root = Path(__file__).resolve().parents[2]
     directory = Path(args.execution_trace_dir).expanduser().resolve()
     directory.mkdir(parents=True, exist_ok=True)
     staged = args.task_mode != 'none'
     task = task_server = lease = worker = inputs = candidate = None
-    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='dagger-prediction')
     future = None
+    stream = None
     audit = AuditWriter(directory/'dagger-inference')
     failure = None
     accepted = 0
@@ -136,6 +149,8 @@ def execute_dagger(args):
             action_basis='absolute_software_dispatched_target',fps=30,
             dagger_hand_control=os.environ.get('SHARPA_DAGGER_HAND_CONTROL', 'absolute'),
             policy_control_hz=30,human_control_hz=100,
+            shadow_predictions=dict(file=archive.filename, schema=archive.schema,
+                                    shape=[50, 58], unit='rad', basis='absolute'),
             policy_candidate=dict(enabled=True,topic='/recording/policy_candidate',
                 schema='sharpa.policy_candidate.v1',sample_rate_hz=30,unit='rad',basis='absolute',
                 executed=False,semantics='software_target_before_hardware_output',
@@ -228,6 +243,13 @@ def execute_dagger(args):
             if task:
                 with task.lock:
                     stage_state = task.data['execution_state']
+            continuous = (mode in ('HOLD', 'HOLDING', *HUMAN_MODES)
+                          and authority.get('intervention_id') is not None
+                          and not authority.get('resume_preparing', False)
+                          and not candidate_config.get('shadow_use_rtc_prefix', False))
+            if stream is not None and not continuous:
+                stream.stop()
+                stream = None
             if task and stage_state == 'STOPPING':
                 break
             if task and args.num_chunks and accepted >= args.num_chunks and mode in ('POLICY', 'RESUMING'):
@@ -308,6 +330,10 @@ def execute_dagger(args):
                     shadow_ticket = dict(stage_id=None, prompt=args.prompt)
                 key = (authority['intervention_id'], shadow_ticket['stage_id'], shadow_ticket['prompt'])
                 if candidate.key != key and time.monotonic() >= candidate.retry_at:
+                    # Stop issuing old-stage observations before the seed/enter IPC.
+                    if stream is not None:
+                        stream.stop()
+                        stream = None
                     source = worker.request({'operation':'dagger_candidate_seed'},timeout=2)
                     seed = source['seed']
                     # A manually selected different Prompt must start from a
@@ -318,6 +344,14 @@ def execute_dagger(args):
                         'stage':shadow_ticket['stage_id'], 'prompt':shadow_ticket['prompt']}, seed=seed)
                     if entered is not None:
                         candidate.key = key
+                # Takeover inference has its own clock. Candidate tickets below
+                # only pace virtual playback, never observation acquisition.
+                if stream is not None and stream.identity != (key, generation, candidate.epoch, candidate.worker):
+                    stream.stop()
+                    stream = None
+                if continuous and stream is None:
+                    stream = ShadowStream(key, generation, candidate.epoch, candidate.worker)
+                    pool.submit(stream.run, archive, predict, shadow_ticket, candidate_config['model_version'])
                 if candidate.key is not None and time.monotonic() >= candidate_status_at:
                     candidate.request('status'); candidate_status_at=time.monotonic()+.5
             elif candidate.key is not None:
@@ -455,7 +489,12 @@ def execute_dagger(args):
                     schedule=settings.prefix_attention_schedule,weight=settings.max_guidance_weight,hard_prefix=trained))
                 if response is not None and response.get('ticket') is not None:
                     ticket = response['ticket']
-                    future = pool.submit(predict,shadow_ticket,generation,ticket['context'],shadow=True)
+                    if stream is not None:
+                        future = stream.take()
+                    else:
+                        future = pool.submit(archive.predict, predict, shadow_ticket, generation,
+                                             ticket['context'], candidate.key, ticket['epoch'],
+                                             candidate_config['model_version'])
                     future.ticket = (shadow_ticket,generation,ticket['context'])
                     future.shadow = True
                     future.candidate_key = candidate.key
@@ -527,6 +566,8 @@ def execute_dagger(args):
             task.fault(error)
         raise
     finally:
+        if stream is not None:
+            stream.stop()
         with protect_disable_confirmation():
             if lease:
                 lease.close()
@@ -550,7 +591,6 @@ def execute_dagger(args):
                         inputs.wait(timeout=5)
                     except subprocess.TimeoutExpired:
                         os.killpg(inputs.pid,signal.SIGTERM)  # Input-only process group.
-                pool.shutdown(wait=False,cancel_futures=True)
                 if task:
                     if task.data['execution_state'] == 'STOPPING' and failure is None:
                         task.transition('COMPLETED' if task.data.get('finish_requested') else 'STOPPED','DAgger execution ended; hardware session cleanup follows')

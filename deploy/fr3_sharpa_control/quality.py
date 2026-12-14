@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import time
 import uuid
 
@@ -136,6 +137,20 @@ def finish(directory, *, outcome, reason, returncode, recorder_closed):
             "recorder_closed": bool(recorder_closed), "ended_unix_ns": time.time_ns(),
         })
         bag = payload(directory, value)
+        if recorder_closed and value.get("archive") and bag.is_dir():
+            # The MCAP target only exists after close. Include the sidecar before
+            # save_quality reseals the manifest, also across separate filesystems.
+            from deploy.fr3_sharpa_runtime.shadow_archive import ShadowArchive
+            source = directory / ShadowArchive.filename
+            target = bag / source.name
+            if source.is_file() and not target.exists():
+                temporary = bag / (".shadow-" + uuid.uuid4().hex)
+                try:
+                    shutil.copyfile(source, temporary)
+                    temporary.rename(target)
+                except OSError as error:
+                    value["shadow_archive_error"] = str(error)
+                    temporary.unlink(missing_ok=True)
         if (bag / "episode.json").is_file():
             episode = json.loads((bag / "episode.json").read_text())
             # A process/SDK error is not an operator judgment about task success.
