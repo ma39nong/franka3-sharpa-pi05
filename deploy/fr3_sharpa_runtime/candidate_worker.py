@@ -57,8 +57,8 @@ def main():
                     elif operation == 'resume_snapshot':
                         snapshot = plan.resume_snapshot(now)
                     elif operation == 'install':
-                        plan.install(request['actions'], request['receipt'], request['state'],
-                                     request['query'], request['epoch'], now)
+                        installed = bool(plan.install(request['actions'], request['receipt'], request['state'],
+                                     request['query'], request['epoch'], now))
                     elif operation == 'failure':
                         if request['epoch'] == plan.epoch:
                             plan.fail(request['reason'], now)
@@ -66,12 +66,16 @@ def main():
                         raise ValueError('Unknown candidate operation')
                     result = dict(status='PASS', epoch=plan.epoch if plan else 0,
                                   candidate_status=last, ticket=ticket if operation=='predict' else None,
-                                  snapshot=snapshot if operation=='resume_snapshot' else None)
+                                  snapshot=snapshot if operation=='resume_snapshot' else None,
+                                  **({'installed': installed,
+                                      **({} if installed else {'reason': 'candidate inactive or epoch mismatch'})}
+                                     if operation == 'install' else {}))
                 except Exception as error:
                     if plan is not None and plan.active and operation!='resume_snapshot':
                         plan.fail(str(error), time.monotonic())
                     result = dict(status='PASS' if operation in ('install','resume_snapshot') else 'FAIL', reason=str(error),
-                                  epoch=plan.epoch if plan else 0, candidate_status=last)
+                                  epoch=plan.epoch if plan else 0, candidate_status=last,
+                                  **({'installed': False} if operation == 'install' else {}))
                 print(json.dumps(result, allow_nan=False), flush=True)
             now = time.monotonic()
             if now >= next_tick:

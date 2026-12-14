@@ -3,6 +3,7 @@ import time
 import numpy as np
 import pytest
 
+from deploy.fr3_sharpa_runtime.dagger_execution import record_shadow_prediction
 from deploy.fr3_sharpa_runtime.policy_candidate import CandidatePlan, CandidateCoverage
 from deploy.fr3_sharpa_runtime.resume_handoff import (
     DIRECT_ENTRY_TOLERANCE_RAD,
@@ -227,3 +228,77 @@ def test_prepare_resume_rejects_expired_curve_with_resume_rejected():
             validate=lambda w: None,
             step=lambda a, b: None,
         )
+
+
+def _dummy_prediction(qid='q-shadow-1'):
+    actions = np.full((50, 58), 0.12, dtype=np.float32)
+    state = np.full(58, 0.05, dtype=np.float32).tolist()
+    return dict(
+        result=({}, actions, None),
+        receipt=None,
+        captured=123456789,
+        completed_monotonic_ns=123999999,
+        observation_state=state,
+        query=dict(query_id=qid, captured_monotonic_ns=123456789, topic_stamp_ns={}),
+    )
+
+
+def test_record_shadow_prediction_splits_completed_and_installed_in_order():
+    events = []
+
+    class FakeCandidate:
+        def request(self, op, **kwargs):
+            assert op == 'install'
+            # Completed event must already be logged before install runs.
+            assert [e['event'] for e in events] == ['shadow_prediction_completed']
+            return dict(status='PASS', epoch=2, installed=True)
+
+    record_shadow_prediction(
+        lambda **ev: events.append(ev),
+        FakeCandidate(),
+        generation=4,
+        intervention_id=7,
+        stage='harvest_1',
+        prompt='Left hand picks tomatoes',
+        prediction=_dummy_prediction('q-ok'),
+        epoch=2,
+    )
+    assert [e['event'] for e in events] == ['shadow_prediction_completed', 'shadow_prediction_installed']
+    assert events[0]['query_id'] == events[1]['query_id'] == 'q-ok'
+    assert np.asarray(events[0]['actions']).shape == (50, 58)
+    assert len(events[0]['observation_state']) == 58
+    assert 'installed_monotonic_ns' in events[1]
+    assert 'actions' not in events[1]
+
+
+@pytest.mark.parametrize(
+    'response,expected_reason',
+    [
+        (dict(status='PASS', epoch=2, installed=False, reason='joint limit exceeded'), 'joint limit exceeded'),
+        (dict(status='PASS', epoch=2, installed=False, reason='candidate inactive or epoch mismatch'), 'candidate inactive or epoch mismatch'),
+        (None, 'candidate worker IPC failed or timed out'),
+    ],
+)
+def test_record_shadow_prediction_logs_install_failed_without_false_installed(response, expected_reason):
+    events = []
+
+    class FakeCandidate:
+        def request(self, op, **kwargs):
+            assert op == 'install'
+            return response
+
+    record_shadow_prediction(
+        lambda **ev: events.append(ev),
+        FakeCandidate(),
+        generation=4,
+        intervention_id=7,
+        stage='harvest_1',
+        prompt='Left hand picks tomatoes',
+        prediction=_dummy_prediction('q-fail'),
+        epoch=2,
+    )
+    assert [e['event'] for e in events] == ['shadow_prediction_completed', 'shadow_prediction_install_failed']
+    assert events[0]['query_id'] == events[1]['query_id'] == 'q-fail'
+    assert np.asarray(events[0]['actions']).shape == (50, 58)
+    assert events[1]['reason'] == expected_reason
+

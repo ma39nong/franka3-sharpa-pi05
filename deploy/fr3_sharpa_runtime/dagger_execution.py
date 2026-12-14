@@ -23,6 +23,35 @@ from .stage_handoff import (HandoffObservationExpired, handoff_prediction_budget
 from .resume_handoff import prediction_snapshot
 
 
+def record_shadow_prediction(emit, candidate, *, generation, intervention_id, stage, prompt, prediction, epoch):
+    """Log raw shadow prediction first, then install and record actual install outcome."""
+    shadow_actions = prediction['result'][1].tolist()
+    query = prediction['query']
+    query_id = query.get('query_id')
+    emit(event='shadow_prediction_completed', generation=generation,
+         intervention_id=intervention_id, stage=stage, prompt=prompt,
+         query_id=query_id,
+         captured_monotonic_ns=prediction['captured'],
+         completed_monotonic_ns=prediction['completed_monotonic_ns'],
+         query=query,
+         observation_state=prediction['observation_state'],
+         actions=shadow_actions)
+    response = candidate.request('install', actions=shadow_actions,
+        receipt=prediction['receipt'], state=prediction['observation_state'],
+        query=query, epoch=epoch)
+    if response is not None and response.get('installed') is True:
+        emit(event='shadow_prediction_installed', generation=generation,
+             intervention_id=intervention_id, stage=stage, prompt=prompt,
+             query_id=query_id, installed_monotonic_ns=time.monotonic_ns())
+    else:
+        reason = ((response or {}).get('reason')
+                  or ('candidate worker IPC failed or timed out' if response is None else 'candidate install rejected'))
+        emit(event='shadow_prediction_install_failed', generation=generation,
+             intervention_id=intervention_id, stage=stage, prompt=prompt,
+             query_id=query_id, reason=reason)
+    return response
+
+
 def execute_dagger(args):
     from . import run
     from .shutdown import protect_disable_confirmation
@@ -303,19 +332,12 @@ def execute_dagger(args):
                     try:
                         prediction = pending_shadow.result()
                         if usable:
-                            shadow_actions = prediction['result'][1].tolist()
-                            emit(event='shadow_prediction_installed', generation=generation,
-                                 intervention_id=pending_shadow.candidate_key[0],
-                                 stage=pending_shadow.candidate_key[1],
-                                 prompt=pending_shadow.candidate_key[2],
-                                 captured_monotonic_ns=prediction['captured'],
-                                 completed_monotonic_ns=prediction['completed_monotonic_ns'],
-                                 query=prediction['query'],
-                                 observation_state=prediction['observation_state'],
-                                 actions=shadow_actions)
-                            candidate.request('install', actions=shadow_actions,
-                                receipt=prediction['receipt'],state=prediction['observation_state'],
-                                query=prediction['query'],epoch=pending_shadow.candidate_epoch)
+                            record_shadow_prediction(
+                                emit, candidate, generation=generation,
+                                intervention_id=pending_shadow.candidate_key[0],
+                                stage=pending_shadow.candidate_key[1],
+                                prompt=pending_shadow.candidate_key[2],
+                                prediction=prediction, epoch=pending_shadow.candidate_epoch)
                             if mode=='RESUMING':
                                 # Promote this same completed query. A virtual RTC
                                 # receipt is never passed to the physical timeline.
