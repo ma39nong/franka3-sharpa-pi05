@@ -43,22 +43,35 @@ def main():
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
         "weights": {k: v for k, v in env.items() if k.endswith("CHECKPOINT") and k.startswith("SHARPA_")}})
     env.pop("SHARPA_FOUR_VIEW_RECORD_DIR",None)
-    begin(directory,archive_parent=args.output,recording_format=env.get("SHARPA_RECORD_FORMAT","rosbag"))
+    dagger = env.get('SHARPA_DAGGER_ENABLED') == '1'
+    if dagger:
+        begin(directory,archive_parent=args.output,recording_format=env.get("SHARPA_RECORD_FORMAT","rosbag"))
+    else:
+        env['SHARPA_RECORD_FORMAT'] = 'video'
     script = str(root / "deploy/fr3_sharpa_control/record_session.sh")
     recorder = None
     status = None
     try:
-        with (directory/"run.log").open("ab") as log:
-            subprocess.run(["bash", script, "check"], cwd=root, env=env, check=True,stdout=log,stderr=subprocess.STDOUT)
-        with (directory / "run.log").open("ab") as log:
-            recorder = subprocess.Popen(["bash", script, "--directory", str(directory), "--socket", str(path)],
-                                         cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        deadline = time.monotonic() + 45
-        while not path.exists():
-            if recorder.poll() is not None or time.monotonic() > deadline:
-                raise RuntimeError(f"录制器未就绪：{directory / 'run.log'}")
-            time.sleep(0.1)
-        rpc(path, "status")
+        try:
+            with (directory/"run.log").open("ab") as log:
+                subprocess.run(["bash", script, "check"], cwd=root, env=env, check=True,stdout=log,stderr=subprocess.STDOUT)
+            with (directory / "run.log").open("ab") as log:
+                recorder = subprocess.Popen(["bash", script, "--directory", str(directory), "--socket", str(path)],
+                                             cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            deadline = time.monotonic() + 45
+            while not path.exists():
+                if recorder.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(f"录制器未就绪：{directory / 'run.log'}")
+                time.sleep(0.1)
+            rpc(path, "status")
+        except Exception as error:
+            if dagger:
+                raise
+            print(f'视频录制不可用，部署继续：{error}', file=sys.stderr, flush=True)
+            env.pop('SHARPA_RECORD_SOCKET', None)
+            if recorder is not None and recorder.poll() is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(recorder.pid, signal.SIGINT)  # Preview only.
         # record_command forwards SIGINT once and waits for the existing owner
         # to complete disable/readback and hardware cleanup. No tee pipe.
         status = record_command(command + ["--execution-trace-dir", str(directory / "logs")], directory / "run.log", env=env, cwd=root)
@@ -79,8 +92,9 @@ def main():
         finally:
             error = sys.exc_info()[1]
             outcome = "FAILED" if error or status not in (0, 130) else "STOPPED" if status == 130 else "FINISHED"
-            finish(directory, outcome=outcome, reason=str(error) if error else f"execution exit code: {status}",
-                   returncode=status, recorder_closed=recorder is None or recorder.poll() is not None)
+            if dagger:
+                finish(directory, outcome=outcome, reason=str(error) if error else f"execution exit code: {status}",
+                       returncode=status, recorder_closed=recorder is None or recorder.poll() is not None)
             if error is not None:compact_finalize(directory)
     print(f"本次归档：{directory}", flush=True)
     try:

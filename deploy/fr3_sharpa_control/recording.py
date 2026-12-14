@@ -43,7 +43,23 @@ class RecordingGate:
 
     def start(self):
         if self.enabled and not self.started:
-            rpc(self.path, "start")
+            optional_video = (os.environ.get('SHARPA_RECORD_FORMAT') == 'video'
+                              and os.environ.get('SHARPA_DAGGER_ENABLED') != '1')
+            try:
+                if optional_video:
+                    # Keep an unhealthy preview below the task owner's first
+                    # stream-start IPC deadline. DAgger keeps its original gate.
+                    rpc(self.path, "start", timeout=0.5)
+                else:
+                    rpc(self.path, "start")
+            except (OSError, RuntimeError, ValueError) as error:
+                if not optional_video:
+                    raise
+                # Deployment previews are optional. The task owner must not
+                # lose motion authority merely because MP4 capture is broken.
+                from deploy.fr3_sharpa_runtime.shutdown import stderr
+                stderr(f'[recording] Deployment video unavailable; execution continues: {error}')
+                self.path = None
             self.started = True
 
     def stop(self, *, wait=True):
@@ -86,7 +102,7 @@ def write_json(path, data):
 
 
 def command_publisher(node, gate):
-    if not gate.enabled:
+    if not gate.enabled or os.environ.get('SHARPA_RECORD_FORMAT') == 'video':
         return lambda values, stamp: None
     from sensor_msgs.msg import JointState
     from deploy.fr3_sharpa_runtime.protocol import SHARPA_JOINT_NAMES

@@ -410,5 +410,5 @@ def plan_environment(plan):
         raise ValueError('Invalid DAgger hand control mode')
     env['SHARPA_DAGGER_HAND_CONTROL'] = hand_control if plan['settings'].get('dagger') else 'absolute'
     env['SHARPA_RECORD_FORMAT'] = (plan['settings'].get('dagger_recording_format', 'rosbag')
-                                  if plan['settings'].get('dagger') else 'rosbag')
+                                  if plan['settings'].get('dagger') else 'video')
     return env

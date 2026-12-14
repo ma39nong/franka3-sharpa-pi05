@@ -206,6 +206,10 @@ class StorageManager:
                 try:
                     rows.append(self.inspect(run))
                 except (OSError, ValueError, KeyError) as error:
+                    # Deployment previews have no sample identity or quality
+                    # lifecycle and must not appear as broken training episodes.
+                    if report(run, 'recording.json').get('recording_format') == 'video':
+                        continue
                     rows.append(dict(id='', directory=str(run), episode=run.name, state='unknown', bytes=0, video_bytes=0, error=str(error)))
         ids = [r.get('id') for r in rows if r.get('id')]
         duplicate = {i for i, count in Counter(ids).items() if count > 1}

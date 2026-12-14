@@ -249,6 +249,9 @@ def main():
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     import os
+    if os.environ.get('SHARPA_DAGGER_ENABLED') != '1':
+        from .video_recorder import main as video_main
+        return video_main(args)
     from .recording_options import enable_rosbag_channels
     enable_rosbag_channels()
     if os.environ.get("SHARPA_RECORD_FORMAT", "rosbag") == "mcap":

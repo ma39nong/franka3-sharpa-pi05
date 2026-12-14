@@ -467,7 +467,7 @@ class DeploymentController:
                           "plan": self.plan, "stop_requested": False}
             try:
                 write_json(self.directory / "run.json", self.plan)
-                if operation == "execute" and plan["settings"]["record"]:
+                if operation == "execute" and plan["settings"]["record"] and plan["settings"].get("dagger"):
                     from .quality import begin
                     archive_parent = plan["settings"]["output"]
                     if plan["settings"].get("dagger"):
@@ -650,6 +650,43 @@ class DeploymentController:
                 # competing close requests; process exit is the completion ACK.
                 mark_stop(self.socket)
 
+    def _video_warning(self, error):
+        """Optional preview failures are visible, without changing task state."""
+        warning = f'视频录制不可用，部署继续：{error}'
+        with self.lock:
+            if self.state.get('video_warning') == warning:
+                return
+            self.state['video_warning'] = warning
+        with suppress(OSError):
+            with (self.directory/'run.log').open('a') as stream:
+                stream.write(json.dumps(dict(component='video_warning', error=str(error)), ensure_ascii=False)+'\n')
+
+    def _recording_result(self, directory, *, during_execution=False):
+        """Return fatal sample failures; report optional video failures separately."""
+        error = None
+        try:
+            report = json.loads((directory/'recording.json').read_text())
+            if not isinstance(report, dict):
+                raise ValueError('录制收尾报告必须为对象')
+            if report.get('status') not in ('COMPLETE', 'NOT_STARTED'):
+                error = '录制未完整收尾：' + str(report.get('error') or report.get('status'))
+            if self.recorder.returncode not in (0, 130):
+                error = error or f'录制器进程异常退出，退出码 {self.recorder.returncode}'
+        except (OSError, ValueError) as exc:
+            error = f'录制收尾报告不可读：{exc}'
+        if during_execution and self.dagger_endpoint is not None and self.dagger_endpoint.exists():
+            error = error or 'DAgger 录制器提前退出'
+        if error and not self.plan['settings'].get('dagger'):
+            self._video_warning(error)
+            return None
+        return error
+
+    def _recorder_exited(self, directory):
+        error = self._recording_result(directory, during_execution=True)
+        if error and not self.cancel.is_set():
+            self.stop(operator_requested=False)
+        return error
+
     def _wait_for_recorder(self):
         """Keep cleanup owned until the writer exits; never interrupt a flush."""
         if self.recorder is None:
@@ -661,8 +698,11 @@ class DeploymentController:
                 return
             except subprocess.TimeoutExpired:
                 elapsed = int(time.monotonic() - started)
+                message = (f'正在等待视频编码与 MP4 收尾完成（已等待 {elapsed} 秒）'
+                           if not self.plan['settings'].get('dagger') else
+                           f'正在等待录制器写盘、标注更新及完整性校验完成（已等待 {elapsed} 秒）；完成后弹出质量评价')
                 self.update('recording_finalizing',
-                    f'正在等待录制器写盘、标注更新及完整性校验完成（已等待 {elapsed} 秒）；完成后弹出质量评价',
+                    message,
                     stop_requested=True)
 
     def stop(self, *, operator_requested=False):
@@ -757,6 +797,7 @@ class DeploymentController:
         env.pop('SHARPA_FOUR_VIEW_RECORD_DIR',None)
         hardware_up = runtime_started = cleanup_verified = False
         camera_lease = None
+        recording_available = self.plan['settings']['record']
         trace = directory / "logs"
         env["SHARPA_SHUTDOWN_REPORT_DIR"] = str(trace)
         env["SHARPA_OPERATOR_STOP_FILE"] = str(directory / "operator-stop.json")
@@ -773,7 +814,16 @@ class DeploymentController:
             self._require_model(self.plan, env)
             self._command(self.plan["check"], "parameter_check", env)
             if self.plan["settings"]["record"]:
-                self._command(["bash", "deploy/fr3_sharpa_control/record_session.sh", "check"], "recording_check", env)
+                try:
+                    self._command(["bash", "deploy/fr3_sharpa_control/record_session.sh", "check"], "recording_check", env)
+                except Cancelled:
+                    raise
+                except Exception as error:
+                    if self.plan['settings'].get('dagger'):
+                        raise
+                    self._video_warning(error)
+                    recording_available = False
+                    env.pop('SHARPA_RECORD_SOCKET', None)
             camera_lease = CameraLease().acquire()
             env[LEASE_ENV] = str(camera_lease.fd)
             self.update("hardware_up", (
@@ -783,21 +833,30 @@ class DeploymentController:
             hardware_up = True  # Includes partially successful compose up.
             self._command(self.plan["hardware"], "hardware", env, timeout=180)
             self._require_model(self.plan, env)
-            if self.plan["settings"]["record"]:
+            if recording_available:
                 self.update("recording_ready", "正在准备录制订阅；Home/prepare期间不写包")
-                self.recorder = self._spawn(["bash", "deploy/fr3_sharpa_control/record_session.sh",
-                                            "--directory", str(directory), "--socket", str(self.socket)], "recorder", env)
-                deadline = time.monotonic() + 45
-                while True:
-                    self._cancelled()
-                    if self.recorder.poll() is not None:
-                        raise RuntimeError("录制器启动失败，请查看run.log")
-                    if self.socket.exists():
-                        rpc(self.socket, "status")
-                        break
-                    if time.monotonic() > deadline:
-                        raise TimeoutError("录制器就绪超时")
-                    time.sleep(0.1)
+                try:
+                    self.recorder = self._spawn(["bash", "deploy/fr3_sharpa_control/record_session.sh",
+                                                "--directory", str(directory), "--socket", str(self.socket)], "recorder", env)
+                    deadline = time.monotonic() + 45
+                    while True:
+                        self._cancelled()
+                        if self.recorder.poll() is not None:
+                            raise RuntimeError("录制器启动失败，请查看run.log")
+                        if self.socket.exists():
+                            rpc(self.socket, "status")
+                            break
+                        if time.monotonic() > deadline:
+                            raise TimeoutError("录制器就绪超时")
+                        time.sleep(0.1)
+                except Cancelled:
+                    raise
+                except Exception as error:
+                    if self.plan['settings'].get('dagger'):
+                        raise
+                    self._video_warning(error)
+                    env.pop('SHARPA_RECORD_SOCKET', None)
+                    interrupt(self.recorder)  # Preview-only process group.
             self._cancelled()
             # Never execute a changed checkout or a weight replaced during warmup.
             fresh = self.preview(self.plan["settings"])
@@ -809,16 +868,14 @@ class DeploymentController:
                 runtime_started = True
             self.update("running", "执行端已启动；停止按钮等效执行端Ctrl-C")
             next_heartbeat = 0.0
+            recorder_exit_observed = False
             while self.runtime.poll() is None:
                 if self.cancel.is_set():
                     # stop() forwards exactly once. Never kill a cleanup in progress.
                     self.update("stopping", "等待双手失能确认和硬件清理完成")
-                if self.recorder and self.recorder.poll() is not None:
-                    report = json.loads((directory / "recording.json").read_text()) if (directory / "recording.json").is_file() else {}
-                    unexpected_dagger_end = (self.dagger_endpoint is not None and self.dagger_endpoint.exists())
-                    if (unexpected_dagger_end or report.get("status") not in ("COMPLETE", "NOT_STARTED")) and not self.cancel.is_set():
-                        failure = "录制器异常退出，已停止执行；原始数据和日志保留"
-                        self.stop(operator_requested=False)
+                if self.recorder and not recorder_exit_observed and self.recorder.poll() is not None:
+                    recorder_exit_observed = True
+                    failure = self._recorder_exited(directory) or failure
                 if (self.task_endpoint or self.dagger_endpoint) and not self.cancel.is_set() and time.monotonic() >= next_heartbeat:
                     from deploy.fr3_sharpa_runtime.task_control import task_rpc
                     next_heartbeat = time.monotonic() + 1.0
@@ -858,14 +915,8 @@ class DeploymentController:
                     failure = f"{failure or ''} 硬件清理：{error}"
             self._wait_for_recorder()
             if self.recorder:
-                try:
-                    recording = json.loads((directory / "recording.json").read_text())
-                    if recording.get("status") not in ("COMPLETE", "NOT_STARTED"):
-                        failure = failure or "录制未完整收尾：" + str(recording.get("error") or recording.get("status"))
-                    if self.recorder.returncode not in (0, 130):
-                        failure = failure or f'录制器进程异常退出，退出码 {self.recorder.returncode}'
-                except (OSError, ValueError) as error:
-                    failure = failure or f"录制收尾报告不可读：{error}"
+                recording_failure = self._recording_result(directory)
+                failure = failure or recording_failure
             if self.dagger_endpoint and (directory/'dagger/frames.jsonl').is_file():
                 try:
                     self._queue_dagger_export(directory)
@@ -908,7 +959,7 @@ class DeploymentController:
                 except (OSError, ValueError) as error:
                     failure = f"人工停止报告保存失败：{error}"
             operator_finished = cleanup_verified and (directory / "operator-stop.json").is_file()
-            if self.plan["settings"]["record"]:
+            if self.plan["settings"]["record"] and self.plan["settings"].get("dagger"):
                 try:
                     from .quality import finish
                     finish(directory, outcome="FAILED" if failure else "FINISHED",
