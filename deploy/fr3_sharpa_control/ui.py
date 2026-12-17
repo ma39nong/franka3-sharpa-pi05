@@ -874,24 +874,31 @@ function renderTask(t){
  $('taskInstructions').textContent=configuring
   ?'点击下方阶段按钮选择初始阶段。'+(initial!==configured[0][0]?'从后续阶段启动需要勾选「人工恢复」并重新核对配置。':'')
   :state==='READY'?'选择阶段后，点击「开始当前阶段」。':'可点击任意阶段；Agent 启动后自动请求下一阶段，人工选择优先。';
- const box=$('taskStages');box.replaceChildren();
- stageList.forEach(([id,name])=>{
-  const b=document.createElement('button');
+ const box=$('taskStages');
+ // Keep the same click target across polls, including between pointerdown and pointerup.
+ const layout=JSON.stringify([configuring,t?.run_id,stageList.map(([id])=>id)]);
+ if(box.dataset.layout!==layout){
+  box.replaceChildren(...stageList.map(([id])=>{
+   const b=document.createElement('button');
+   b.onclick=configuring?()=>selectInitialStage(id):()=>selectLiveStage(id);
+   return b;
+  }));
+  box.dataset.layout=layout;
+ }
+ stageList.forEach(([id,name],index)=>{
+  const b=box.children[index];
   if(configuring){
    const selected=id===initial;
    b.textContent=name+(selected?' · 初始阶段':'');
    b.className=selected?'active':'';
    b.setAttribute('aria-pressed',String(selected));
-   b.onclick=()=>selectInitialStage(id);
   }else{
    const active=live&&t?.active_stage===id, requested=live&&t?.requested_stage===id;
    const passed=live&&t?.completed_stages?.includes(id);
    b.textContent=(active?'● ':requested?'◷ ':'')+name+(passed?' · 已离开':'');
    b.className=active?'active':requested?'pending':passed?'passed':'';
    b.disabled=false;
-   b.onclick=()=>selectLiveStage(id);
   }
-  box.append(b);
  });
 $('taskPrompt').textContent=t?.active_prompt||'尚未接入阶段动作';
 const active=rows.find(stage=>stage.id===t?.active_stage);
