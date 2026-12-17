@@ -318,8 +318,7 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
                                 or getattr(timeline, 'entry_pending', lambda t:False)(now)):
                             acknowledgements.append(dict(status='PASS', entry_pending=True))
                             continue
-                        boundary = timeline.begin_switch(request['task_epoch'], request['request_id'], now,
-                            finish_chunk=request.get('finish_chunk') is True)
+                        boundary = timeline.begin_switch(request['task_epoch'], request['request_id'], now)
                         # Revoke old inference tickets while retaining the moving source curve.
                         core.generation += 1
                         stage_handoff = None
@@ -507,7 +506,8 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
                                 initial_request['speed_scale'], task_epoch=0)
                             pending_rtc_actions = None
                         sample_time = (max(timeline.installed_at, next_tick)
-                            if entry_bridge_until is not None and next_tick <= entry_bridge_until else now)
+                            if timeline.switch is None and entry_bridge_until is not None
+                            and next_tick <= entry_bridge_until else now)
                         target = timeline.sample(sample_time)
                         phase = 'stage_bridge' if stage_handoff is not None else 'policy'
                         status = timeline.status(now)
@@ -558,7 +558,6 @@ def run_owner(node, executor, feedback, recording, publish, protocol, *, gateway
                     core.event('resume_candidate_applied', **resume_admission)
                     resume_admission = None
                 if timeline is not None:
-                    timeline.mark_dispatched(now, command)
                     if stage_handoff and timeline.applied_token == stage_handoff['token']:
                         installed_query = stage_handoff['query']
                         core.accept_policy(core.generation, stage=stage_handoff['stage'], prompt=stage_handoff['prompt'])

@@ -203,8 +203,6 @@ def main() -> None:
                     executor.send(command[LEFT_SHARPA_SLICE], command[RIGHT_SHARPA_SLICE])
                     publish_frame(command)
                     stream_last_command = command.copy()
-                    if args.online_task_handoff:
-                        stream.mark_dispatched(now, command)
                     if args.online_task_handoff and stream.applied_token != previous_handoff_token:
                         stream.applied_monotonic_s = time.monotonic()
                         stream_event("handoff_applied", token=stream.applied_token,
@@ -292,8 +290,7 @@ def main() -> None:
                 if not args.online_task_handoff or stream is None:
                     raise ValueError("Online task handover is not enabled or no active stream")
                 fresh_feedback()
-                boundary = stream.begin_switch(request["task_epoch"], request["request_id"], time.monotonic(),
-                                               finish_chunk=request.get("finish_chunk") is True)
+                boundary = stream.begin_switch(request["task_epoch"], request["request_id"], time.monotonic())
                 stream_event("switch_requested", boundary=boundary, arm_speed=gateway_speed)
                 print(json.dumps({"status": "PASS", "boundary": boundary}), file=protocol, flush=True)
             elif operation == "stream_handoff":

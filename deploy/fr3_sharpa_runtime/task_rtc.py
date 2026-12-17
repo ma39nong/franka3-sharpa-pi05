@@ -284,11 +284,6 @@ class TaskRTC:
             if self.streaming:
                 status = self.backend.status()
                 c.data["chunk_progress"] = status
-                if (self.boundary and "finish_chunk_at" in self.boundary
-                        and not (status.get("handoff") or {}).get("tail_finished")
-                        and self.bridge_ticket is None):
-                    c.data["inference_status"] = "finishing_chunk"
-                    return True
                 if self.bridge_ticket is not None:
                     if status.get("applied_token") == self.boundary["token"]:
                         with c.installation(self.bridge_ticket) as valid:
@@ -415,7 +410,9 @@ class TaskRTC:
                     # A scheduling estimate only. Hard 200ms gates still run
                     # before inference, after inference AND in the worker.
                     age_budget = 0.2 - min(self.policy_duration, 0.15) - 0.02
-                    if not 0 <= age <= age_budget:
+                    predates_switch = (self.boundary is not None and
+                                       observation["_captured_monotonic_ns"] / 1e9 < self.boundary["requested_at"])
+                    if predates_switch or not 0 <= age <= age_budget:
                         self.record("observation_discarded", reason="refresh before policy slot", age_s=age)
                         self.acquisition = None
                     else:
@@ -612,11 +609,7 @@ class SDKTaskBackend:
 
     def begin_switch(self, epoch, request_id):
         request = dict(operation="stream_switch", task_epoch=epoch, request_id=request_id)
-        if getattr(self.args, "task_mode", None) == "tomato-in-hand119":
-            request["finish_chunk"] = True
-        return self.worker.request(
-            request, timeout=0.5
-        )["boundary"]
+        return self.worker.request(request, timeout=0.5)["boundary"]
 
     def handoff(self, actions, boundary, captured):
         ticket = {**boundary, "captured_monotonic_s": captured}

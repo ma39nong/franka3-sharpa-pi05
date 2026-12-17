@@ -294,8 +294,7 @@ def _execute_dagger(args, pool, archive):
                         switch_boundary = switch_ticket = None
                         if state == 'SWITCHING' and mode == 'POLICY' and args.broker_mode == 'rtc':
                             response = worker.request(dict(operation='dagger_stage_switch', generation=generation,
-                                task_epoch=task.data['stage_version'], request_id=task.data['pending_request_id'],
-                                finish_chunk=args.task_mode == 'tomato-in-hand119'), timeout=2)
+                                task_epoch=task.data['stage_version'], request_id=task.data['pending_request_id']), timeout=2)
                             if response.get('rejected'):
                                 continue
                             switch_boundary = response.get('boundary')
@@ -535,9 +534,7 @@ def _execute_dagger(args, pool, archive):
                 due = mode == 'RESUMING' or (status.get('policy_done',False) if args.broker_mode=='serial'
                     else status['consumed_since_install'] >= args.execute_steps)
                 if switch_boundary is not None:
-                    handoff = status.get('handoff') or {}
-                    due = switch_ticket is None and (
-                        'finish_chunk_at' not in switch_boundary or handoff.get('tail_finished') is True)
+                    due = switch_ticket is None
                 if due:
                     if args.num_chunks and accepted >= args.num_chunks and mode=='POLICY':
                         if task and task.data['execution_state']=='RUNNING':

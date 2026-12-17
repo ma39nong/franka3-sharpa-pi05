@@ -166,7 +166,9 @@ class TaskControl:
                 elif source != "operator" and (index == len(self.phases) - 1 or target != self.phases[index + 1]):
                     raise ValueError("Agent 仅可请求下一阶段")
                 if (manual_selection and target == d["requested_stage"]
-                        and state in ("SWITCH_REQUESTED", "SWITCHING", "RESUMING")):
+                        and (state in ("SWITCH_REQUESTED", "SWITCHING", "RESUMING")
+                             or (state == "RUNNING" and target == d["active_stage"]
+                                 and not getattr(self, "dagger_suspended", False)))):
                     # A second click must not revoke the in-flight stage prediction.
                     self.seen[request_id] = fingerprint
                     if len(self.seen) > 4096:
