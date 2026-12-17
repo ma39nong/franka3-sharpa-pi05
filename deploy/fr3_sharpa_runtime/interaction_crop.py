@@ -19,8 +19,24 @@ LOCATOR_SHA256 = '8b06ab9aa07e513e73d305b7c2f3ca5d060ee0a05ed5ab08a822df144a1d89
 PRIMARY_SHA256 = '19069cbd6fb9f1763798585685e3606bbe57e05f2a99ffdecd015e31bc04c305'
 
 
-def crop_capabilities(tomato_model, locator_sha):
-    in_hand = tomato_model.get('task_profile') == 'tomato-in-hand119'
+def resolve_roi_profile(norm_stats, task_mode=None):
+    """Select the online ROI profile without silently falling back to legacy old100_r11."""
+    from .tomato_model import IN_HAND_STATS_SHA256_SET, R11_STATS_SHA256
+
+    mode = os.environ.get('SHARPA_DEPLOY_TASK_MODE', 'none') if task_mode is None else task_mode
+    stats_sha = hashlib.sha256(Path(norm_stats).read_bytes()).hexdigest()
+    if mode == 'tomato-in-hand119' or stats_sha in IN_HAND_STATS_SHA256_SET:
+        return 'in_hand119_right_truss_v1'
+    if mode == 'tomato-b' or stats_sha == R11_STATS_SHA256:
+        return 'old100_r11'
+    return 'in_hand119_right_truss_v1'
+
+
+def crop_capabilities(tomato_model, locator_sha, *, roi_profile=None):
+    resolved = roi_profile or tomato_model.get('roi_profile')
+    if resolved is None:
+        resolved = 'old100_r11' if tomato_model.get('task_profile') == 'tomato-b' else 'in_hand119_right_truss_v1'
+    in_hand = resolved == 'in_hand119_right_truss_v1'
     result = dict(enabled=True, locator_sha256=locator_sha,
                   image_keys=tomato_model['image_keys'], uses_future_frames=False,
                   roi_revision='in_hand119_right_truss_causal_v1' if in_hand else InteractionCropper.revision)
@@ -83,8 +99,7 @@ class InteractionCropper:
         torch.set_num_threads(4)
         cv2.setNumThreads(1)
         locator = RgbLocator(root, device=os.environ.get('SHARPA_CROP_DEVICE', 'cuda'))
-        from .tomato_model import IN_HAND_STATS_SHA256
-        roi_profile = 'in_hand119_right_truss_v1' if os.environ.get('SHARPA_DEPLOY_TASK_MODE') == 'tomato-in-hand119' or hashlib.sha256(Path(norm_stats).read_bytes()).hexdigest() == IN_HAND_STATS_SHA256 else 'old100_r11'
+        roi_profile = resolve_roi_profile(norm_stats)
         stats = json.loads(Path(norm_stats).read_text())['norm_stats']['state']
         instance = cls(locator, np.asarray(stats['q99'])-np.asarray(stats['q01']),
                        status_dir=os.environ.get('SHARPA_CROP_STATUS_DIR'), roi_profile=roi_profile)
@@ -150,7 +165,9 @@ class InteractionCropper:
             self.window = self.window_type()
         pixels = native_crop(image, box) if box is not None else image
         if box is not None:
-            crop = cv2.resize(pixels, (224, 224), interpolation=cv2.INTER_AREA)
+            # Match offline training's INTER_CUBIC when upscaling (<224px) to avoid INTER_AREA blockiness.
+            interpolation = cv2.INTER_CUBIC if min(pixels.shape[:2]) < 224 else cv2.INTER_AREA
+            crop = cv2.resize(pixels, (224, 224), interpolation=interpolation)
         else:
             # Preserve aspect ratio, matching the full-view input convention.
             ratio = 224/max(width,height)

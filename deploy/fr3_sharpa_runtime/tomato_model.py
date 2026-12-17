@@ -23,6 +23,13 @@ R11_STEPS = {
 
 
 IN_HAND_STATS_SHA256 = "8b06358841e0570ff842883ab8a49a0fd3c9be7b68b59820d93741cd8a06ccde"
+IN_HAND204_STATS_SHA256 = "a623ccc815822fe086d66e8c2ce6f65d0f948189bb28ca49fb875506e95f5386"
+IN_HAND209_STATS_SHA256 = "a965bac278e329a30280a3885589a074ad6cf3048b94f23a34505e88cf67bc2c"
+IN_HAND_STATS_SHA256_SET = frozenset({
+    IN_HAND_STATS_SHA256,
+    IN_HAND204_STATS_SHA256,
+    IN_HAND209_STATS_SHA256,
+})
 IN_HAND_STEPS = {'a48a691acbc68dc0742071970f9de31c3437666dbf0c305170e4b7e083e14345': 10000, '98f287ff0f89a3f76e2e41096fdddde35362451f5770fe15564081aac1139841': 15000, 'd43cc4708b3019e99f5162a3fde6cf92c866835e42470fc1a7028f1b877accd0': 20000}
 
 def identify(stats_sha, manifest_sha, metadata_sha):
@@ -47,7 +54,8 @@ def identify(stats_sha, manifest_sha, metadata_sha):
                     subtask_variant="b_coarse", profile="full-delta", action_dim=58,
                     action_horizon=50, action_hz=30, stage_contract="tomato-coarse-four-prompts-en-v4",
                     image_keys=list(FOUR_IMAGE_KEYS), visual_tokens=1024,
-                    offline_training_roi_uses_future=True, online_roi_required=True,
+                    roi_profile="old100_r11", offline_training_roi_uses_future=True,
+                    online_roi_required=True,
                     evidence="verified checkpoint-owned statistics and Orbax fingerprints")
     if (stats_sha, manifest_sha, metadata_sha) != (STATS_SHA256, MANIFEST_SHA256, METADATA_SHA256):
         return None

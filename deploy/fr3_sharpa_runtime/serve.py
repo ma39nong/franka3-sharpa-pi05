@@ -66,8 +66,10 @@ def main() -> None:
         import os
         from .interaction_crop import InteractionCropper, locator_identity
         _, locator_sha = locator_identity(os.environ.get("SHARPA_CROP_LOCATOR", ""))
-        from .interaction_crop import crop_capabilities
-        metadata["interaction_crop"] = crop_capabilities(metadata["tomato_model"], locator_sha)
+        from .interaction_crop import crop_capabilities, resolve_roi_profile
+        metadata["interaction_crop"] = crop_capabilities(
+            metadata["tomato_model"], locator_sha, roi_profile=resolve_roi_profile(config.NORM_STATS)
+        )
     if args.check_only:
         print(json.dumps(metadata, indent=2))
         if args.report:
@@ -116,7 +118,9 @@ def main() -> None:
         from .interaction_crop import InteractionCropper, attach_cropper
         cropper = InteractionCropper.from_environment(config.NORM_STATS)
         attach_cropper(policy, cropper)
-        metadata["interaction_crop"] = crop_capabilities(metadata["tomato_model"], cropper.locator_sha256)
+        metadata["interaction_crop"] = crop_capabilities(
+            metadata["tomato_model"], cropper.locator_sha256, roi_profile=cropper.roi_profile
+        )
     if recap:
         # Exercise the missing-prompt path before checking explicit stage prompts.
         observation.pop("prompt")

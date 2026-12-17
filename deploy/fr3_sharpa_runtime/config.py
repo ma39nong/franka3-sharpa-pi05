@@ -123,8 +123,10 @@ def prepare_policy_validation():
                 if path.is_file():
                     verified[key] = hashlib.sha256(path.read_bytes()).hexdigest()
         if signature[1] is not None and contract.get("tomato_model") and contract["tomato_model"].get("online_roi_required"):
-            from .interaction_crop import crop_capabilities, LOCATOR_SHA256
-            verified["interaction_crop"] = crop_capabilities(contract["tomato_model"], LOCATOR_SHA256)
+            from .interaction_crop import crop_capabilities, resolve_roi_profile, LOCATOR_SHA256
+            verified["interaction_crop"] = crop_capabilities(
+                contract["tomato_model"], LOCATOR_SHA256, roi_profile=resolve_roi_profile(NORM_STATS)
+            )
         if signature != _asset_signature(paths):
             raise ValueError("Checkpoint assets changed during validation; execution blocked")
         _validation_cache = (context, signature, verified)
